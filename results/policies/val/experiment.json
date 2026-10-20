@@ -1,0 +1,24 @@
+{
+  "split": "val",
+  "checkpoint": "models/mlp_multioutput_v1.pt",
+  "scales_path": "results/objectives/train/scales.json",
+  "scales": {
+    "hits_rms": 0.5812712076507811,
+    "bytes_rms": 29.20361944630918,
+    "write_mean_size": 40.5403709326903
+  },
+  "preferences": [
+    "hits",
+    "bytes",
+    "balanced"
+  ],
+  "write_weights": [
+    0.0,
+    0.25,
+    0.5,
+    1.0,
+    2.0
+  ],
+  "traces": 36,
+  "note": "Exploratory validation replay, not held-out test performance"
+}

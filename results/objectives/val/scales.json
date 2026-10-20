@@ -1,0 +1,31 @@
+{
+  "source_split": "train",
+  "scales": {
+    "hits_rms": 0.5812712076507811,
+    "bytes_rms": 29.20361944630918,
+    "write_mean_size": 40.5403709326903
+  },
+  "utility": "wh*hits/hits_rms + wb*bytes/bytes_rms - ww*object_size/write_mean_size",
+  "ties": "reject",
+  "preferences": {
+    "hits": [
+      1.0,
+      0.0
+    ],
+    "bytes": [
+      0.0,
+      1.0
+    ],
+    "balanced": [
+      0.5,
+      0.5
+    ]
+  },
+  "write_weights": [
+    0.0,
+    0.25,
+    0.5,
+    1.0
+  ],
+  "note": "Label-oracle decisions only; not model predictions or policy replay"
+}
