@@ -1,0 +1,154 @@
+# Decision Log
+
+Running record of assumptions, commands, results, and open questions, per
+the working convention in [CLAUDE.md](../CLAUDE.md) (SS11). Updated as work
+proceeds rather than reconstructed after the fact.
+
+## Checkpoint 1 feedback tracker
+
+Feedback received on the Checkpoint 1 progress report.
+
+| # | Feedback (paraphrased) | Status |
+|---|---|---|
+| 1 | Liked the counterfactual label handling and the Flashield discussion | No action needed |
+| 2 | Synthetic workload (fixed Zipf, 1K objects) may be too easy to tell policies apart; a good frequency threshold can just protect the known-popular set. Admission matters most under churn (new objects becoming popular, one-hit wonders, shifting popularity). Add churn to the synthetic generator; make sure real-trace windows actually exercise it. | **In progress.** Confirmed real clusters do exhibit churn, but it is highly cluster-dependent (see Finding 3). Synthetic-generator churn addition not started. |
+| 3 | Check the label distribution; under the Zipf settings most objects are requested less than once per 100 requests, so many `net_hit_benefit`/`net_byte_hit_benefit` labels are probably zero -- this would explain RMSE barely beating the constant-mean baseline. | **Not started on real data.** Expect it to be worse, not better, than synthetic -- see Finding 1 (mean ~2 requests/object cluster-wide). |
+| 4 | Give RQ1 a concrete systems scenario. | Not started (report writing, not pipeline). |
+| 5 | Twitter traces are in-memory (DRAM); write cost matters more for flash caches. Either justify write cost for DRAM or add flash-cache traces (e.g. Meta CacheLib, cacheMon collection). | **Decided:** reframe write cost for DRAM in the next report update. Add Meta CacheLib (flash, same `oracleGeneral` format, no new decoder needed) as a named "future work" item for the following checkpoint. |
+| 6 | Since admission depends on the sign of U, evaluate the predictor on decisions too (admit/reject match rate vs. label, or AUC for "admitting helps"), not just RMSE. | Not started. |
+| 7 | The 100-request horizon may be short relative to typical eviction age. Compare against actual eviction age per configuration and try longer horizons. | **Not started**, blocked on finalizing which cluster(s)/window(s) to use first. |
+| 8 | Add dates and owners for remaining milestones. | Not started (report writing). |
+
+## Findings
+
+### Finding 1: Decoder validated for the `oracleGeneral` binary format
+
+Struct: `<IQIq>` (`timestamp: uint32`, `obj_id: uint64`, `obj_size: uint32`,
+`next_access_vtime: int64`), 24 bytes/record, little-endian. Confirmed
+against the `cacheMon/cache_dataset` README.
+
+Validated by internal consistency, not just plausible-looking values:
+`next_access_vtime` correctly predicted the 0-based index of the next
+occurrence of the same `obj_id`, checked against every multi-occurrence
+object in the first 10 decoded records of `cluster10.oracleGeneral.zst`
+(raw). This would not hold if the struct's field order or byte order were
+wrong.
+
+Decoder: [`src/cache_research/real_trace.py`](../src/cache_research/real_trace.py).
+
+### Finding 2: `sample100` confirmed as object-ID-based sampling
+
+Compared `cluster10.oracleGeneral.zst` (raw) against
+`sample100/cluster10.oracleGeneral.sample100.zst`:
+
+| | requests | unique objects | mean reqs/object |
+|---|---:|---:|---:|
+| raw | 139,150,615 | 69,561,281 | 2.0004 |
+| sample100 | 1,390,771 | 695,235 | 2.0004 |
+
+Both requests and unique objects dropped by ~100.05x; mean requests/object
+essentially unchanged. This is the signature of object-ID-based sampling
+(retain ~1% of objects with their full sequences), not naive request
+subsampling (which would have collapsed mean reqs/object toward 1).
+`sample100` is safe to use for frequency/recency-dependent labels.
+
+Also notable on its own: **mean requests/object is ~2.0 across the entire
+139M-request raw cluster**, not just a sampling artifact. Most of this
+cluster's catalog is requested only once or twice over the whole week --
+direct evidence the real workload is dominated by near-one-hit-wonders,
+exactly the regime feedback item 2 says admission matters most in.
+
+### Finding 3: Churn is highly cluster-dependent -- a single cluster cannot represent "Twitter workloads"
+
+Churn profile (rate of newly-seen `obj_id`s per 50k-request chunk) over the
+first 500k requests of each cluster's `sample100` file:
+
+**`cluster10`** (smallest raw cluster, 821MB): flat 50.0% new in every
+single chunk, zero decay across the full window. Strong, sustained churn.
+
+**`cluster3`** (4.3GB raw): starts at 6.4% new in the first chunk, decays
+sharply, settles to ~1.3-2.4% new by 500k requests. Only 11,400 unique
+objects touched in 500k requests (vs. `cluster10`'s 250,015) -- ~22x more
+concentrated. Much closer to the fixed-popular-set pattern feedback item 2
+warned could make a plain frequency threshold "too easy."
+
+**Implication:** cluster selection for the real-data evaluation must
+deliberately include both regimes (high-churn and concentrated/stable), not
+just whichever cluster was smallest/fastest to download.
+
+### Finding 4: `cluster10` object sizes are nearly uniform -- a problem for RQ2 specifically on this cluster
+
+Working-set calibration, first 500k requests of `cluster10` (`sample100`):
+250,015 unique objects, 5,506,810 total bytes, **mean object size 22.0
+bytes**. Cross-checked against the raw 10-record decode: 8 of 10 unique
+objects were exactly 22 bytes, 2 were ~3,200-3,300 bytes. The arithmetic
+is only consistent with the ~250k-object population being overwhelmingly
+22-byte objects, with a small number of much larger outliers.
+
+**Implication:** with object sizes this close to uniform, object hit rate
+and byte hit rate are nearly collinear on this cluster -- little room for
+them to diverge, which undercuts the OHR-vs-BHR trade-off RQ2 is meant to
+characterize. `cluster10` is a good stress test for churn/one-hit-wonder
+behavior but a poor one for demonstrating objective divergence by itself.
+Need to check object-size variance on other candidate clusters before
+finalizing which ones anchor the RQ2 real-data results.
+
+### Finding 5: `cluster3` has genuine size diversity -- complements `cluster10`
+
+Object-size calibration, first 500k requests of `cluster3` (`sample100`):
+11,400 unique objects, 1,267,399 total bytes, mean size 111.2 bytes,
+**stddev 250.2** (larger than the mean -- heavy-tailed), range 11-5,432
+bytes. Contrast with `cluster10`'s near-uniform 22-byte objects (Finding 4).
+
+**Implication:** `cluster10` and `cluster3` are complementary, not
+redundant. `cluster10` stresses churn/one-hit-wonder behavior but has
+almost no size variance (poor for OHR-vs-BHR divergence). `cluster3` has
+more concentrated popularity (less churn) but real size spread (good for
+OHR-vs-BHR divergence). Decision: use both as the initial cluster set
+rather than continuing to survey additional clusters -- together they
+cover both axes feedback item 2 and the RQ2 trade-off story need.
+
+### Finding 6: `horizon=100` badly undercaptures real eviction age on both clusters (feedback item 7, confirmed empirically)
+
+Eviction-age profile (plain LRU, first 500k requests of each cluster's
+`sample100` file, capacities as fractions of working-set size):
+
+| cluster | capacity (% WS) | evictions | median age | p90 age |
+|---|---:|---:|---:|---:|
+| cluster10 | 1% (55,068 B) | 247,512 | 5,006 | 5,008 |
+| cluster10 | 5% (275,340 B) | 237,500 | 25,027 | 25,036 |
+| cluster10 | 10% (550,681 B) | 224,985 | 50,054 | 50,069 |
+| cluster10 | 25% (1,376,702 B) | 187,438 | 125,128 | 125,153 |
+| cluster3 | 1% (12,673 B) | 130,571 | 281 | 571 |
+| cluster3 | 5% (63,369 B) | 57,609 | 2,790 | 6,516 |
+| cluster3 | 10% (126,739 B) | 36,025 | 8,692 | 20,988 |
+| cluster3 | 25% (316,849 B) | 16,898 | 45,382 | 99,699 |
+
+`cluster10`'s median and p90 are nearly identical at every capacity and
+scale almost exactly linearly with capacity -- consistent with Finding 3
+(near-zero reuse, ~50% of requests are brand-new objects): the cache
+behaves close to FIFO rather than LRU. `cluster3` shows real median/p90
+divergence, consistent with genuine popularity-driven LRU dynamics.
+
+Even at the smallest capacity tested on each cluster, median eviction age
+(5,006 for cluster10; 281 for cluster3) exceeds `horizon=100` by 3-50x.
+
+**Decision: use `horizon=500`** for real-trace counterfactual label
+generation. Grounded (a measured 5x increase, not an arbitrary guess) and
+computationally tractable (~5x `counterfactual()` cost vs. the synthetic
+default, not ~50x). Reasonably well-matched to `cluster3` at small
+capacities. **Known, disclosed limitation:** this still undercaptures true
+eviction age on `cluster10` except at capacities smaller than those tested
+here -- state this explicitly in the report's limitations, do not paper
+over it.
+
+## Open questions / next steps
+
+- Run a calibration pass of `generate_dataset()` (unchanged) on real data
+  with `horizon=500` to get actual wall-clock timing before committing to
+  the full real-trace label generation run.
+- Run the label-sparsity diagnostic (feedback item 3) on real labels before
+  trusting any RMSE/correlation numbers from them.
+- Add decision-level evaluation (match rate / AUC, feedback item 6) --
+  independent of which data source, can be added to `evaluate_policies.py`
+  whenever convenient.
