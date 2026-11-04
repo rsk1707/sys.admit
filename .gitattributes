@@ -1,0 +1,23 @@
+# Normalize all text files to LF line endings regardless of platform/editor.
+* text=auto eol=lf
+
+*.py text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+*.sbatch text eol=lf
+*.json text eol=lf
+*.csv text eol=lf
+*.txt text eol=lf
+*.cfg text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+# Binary files: never touch line endings.
+*.pt binary
+*.pth binary
+*.ckpt binary
+*.png binary
+*.pdf binary
+*.zst binary
