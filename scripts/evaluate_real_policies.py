@@ -53,6 +53,10 @@ WINDOW = 15_000  # deliberately small -- see SCOPE NOTE above
 CLUSTERS = [
     {"name": "cluster3", "path": TRACE_ROOT / "cluster3.oracleGeneral.sample100.zst", "capacity": 12673},
     {"name": "cluster10", "path": TRACE_ROOT / "cluster10.oracleGeneral.sample100.zst", "capacity": 55068},
+    # Intermediate cluster on both churn and object-size diversity -- see
+    # docs/decision_log.md. Capacity matches the one used for its own
+    # counterfactual-label generation run, same convention as cluster3/10.
+    {"name": "cluster45", "path": TRACE_ROOT / "cluster45.oracleGeneral.sample100.zst", "capacity": 96548},
 ]
 
 TARGETS = ["net_hit_benefit", "net_byte_hit_benefit"]

@@ -29,7 +29,15 @@ from torch import nn
 
 SEED = 42
 TRAIN_CSV = Path("results/real_trace/cluster3_horizon500.csv")
-VAL_CSV = Path("results/real_trace/cluster10_horizon500_budget.csv")
+# Two illustrative check clusters, not a generalization claim either way --
+# cluster45 sits intermediate between cluster3 and cluster10 on both churn
+# and object-size diversity (docs/decision_log.md), so comparing its
+# transfer behavior against cluster10's tests whether byte-benefit
+# transfer failure (Finding 9) scales with size-distance from cluster3.
+CHECK_CSVS = {
+    "cluster10": Path("results/real_trace/cluster10_horizon500_budget.csv"),
+    "cluster45": Path("results/real_trace/cluster45_horizon500.csv"),
+}
 OUTPUT_PATH = Path("models/mlp_real_multioutput_v1.pt")
 
 TARGET_NAMES = ["net_hit_benefit", "net_byte_hit_benefit"]
@@ -86,13 +94,23 @@ def main():
     torch.manual_seed(SEED)
 
     train_df = pd.read_csv(TRAIN_CSV)
-    val_df = pd.read_csv(VAL_CSV)
+    # cluster10 remains the early-stopping driver (unchanged behavior from
+    # the original run); cluster45 is an additional, report-only check.
+    val_df = pd.read_csv(CHECK_CSVS["cluster10"])
+    extra_check_dfs = {
+        name: pd.read_csv(path)
+        for name, path in CHECK_CSVS.items()
+        if name != "cluster10"
+    }
 
     feature_names = [c for c in train_df.columns if c not in METADATA]
     if len(feature_names) != 9:
         raise ValueError(f"Expected 9 features (cache_capacity excluded); got {feature_names}")
     if set(train_df.columns) != set(val_df.columns):
         raise ValueError("Train and validation columns differ")
+    for name, df in extra_check_dfs.items():
+        if set(df.columns) != set(train_df.columns):
+            raise ValueError(f"Train and {name} columns differ")
 
     X_train = train_df[feature_names].to_numpy(dtype=np.float32)
     X_val = val_df[feature_names].to_numpy(dtype=np.float32)
@@ -104,6 +122,8 @@ def main():
 
     print(f"Train (cluster3, complete 500000-request window): {len(X_train):,} samples")
     print(f"'Validation' (cluster10, PARTIAL 285004/500000-request window -- illustrative only): {len(X_val):,} samples")
+    for name, df in extra_check_dfs.items():
+        print(f"Additional check ({name}): {len(df):,} samples")
 
     feature_mean = X_train.mean(axis=0)
     feature_std = X_train.std(axis=0)
@@ -178,6 +198,15 @@ def main():
         "'Validation' (cluster10, partial window -- illustrative only)",
         model, X_val_t, y_val_t, TARGET_NAMES, target_mean, target_std,
     )
+    for name, df in extra_check_dfs.items():
+        X_extra = df[feature_names].to_numpy(dtype=np.float32)
+        y_extra = df[TARGET_NAMES].to_numpy(dtype=np.float32)
+        X_extra_t = torch.from_numpy((X_extra - feature_mean) / feature_std)
+        y_extra_t = torch.from_numpy((y_extra - target_mean) / target_std)
+        report_metrics(
+            f"Additional check ({name}, illustrative only)",
+            model, X_extra_t, y_extra_t, TARGET_NAMES, target_mean, target_std,
+        )
 
     OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
