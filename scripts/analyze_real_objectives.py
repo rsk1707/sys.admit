@@ -102,10 +102,19 @@ def main():
     with SCALES_PATH.open() as f:
         scales = json.load(f)["scales"]
 
-    paths = sorted(
-        p for p in REAL_ROOT.glob("*.csv")
-        if p.name not in {SUMMARY_OUT.name, CONFLICTS_OUT.name}
-    )
+    required_cols = {"net_hit_benefit", "net_byte_hit_benefit", "object_size"}
+    paths = []
+    for p in sorted(REAL_ROOT.glob("*.csv")):
+        if p.name in {SUMMARY_OUT.name, CONFLICTS_OUT.name}:
+            continue
+        # Skip CSVs from other scripts sharing this directory (e.g.
+        # evaluate_real_policies.py's output) instead of crashing on them --
+        # a counterfactual-label CSV always has these three columns.
+        header = pd.read_csv(p, nrows=0).columns
+        if not required_cols.issubset(header):
+            print(f"Skipping {p.name}: not a counterfactual-label CSV (missing {required_cols - set(header)})")
+            continue
+        paths.append(p)
     if not paths:
         raise FileNotFoundError(f"No label CSVs found in {REAL_ROOT}")
 
