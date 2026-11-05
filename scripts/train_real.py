@@ -33,7 +33,14 @@ VAL_CSV = Path("results/real_trace/cluster10_horizon500_budget.csv")
 OUTPUT_PATH = Path("models/mlp_real_multioutput_v1.pt")
 
 TARGET_NAMES = ["net_hit_benefit", "net_byte_hit_benefit"]
-METADATA = {"trace_position", "object_id", *TARGET_NAMES}
+# cache_capacity is constant within any single trace run (12673 for cluster3,
+# 55068 for cluster10), so it carries no information at training time and
+# produces a catastrophic out-of-distribution value when the network built
+# for one constant is evaluated against a completely different constant.
+# Excluded here; this is specific to comparing exactly two single-capacity
+# real clusters, not an issue for the synthetic pipeline (which pools
+# traces across three capacities, giving this feature real variance there).
+METADATA = {"trace_position", "object_id", "cache_capacity", *TARGET_NAMES}
 
 HIDDEN_DIM = 64
 EPOCHS = 1000
@@ -82,8 +89,8 @@ def main():
     val_df = pd.read_csv(VAL_CSV)
 
     feature_names = [c for c in train_df.columns if c not in METADATA]
-    if len(feature_names) != 10:
-        raise ValueError(f"Expected 10 features; got {feature_names}")
+    if len(feature_names) != 9:
+        raise ValueError(f"Expected 9 features (cache_capacity excluded); got {feature_names}")
     if set(train_df.columns) != set(val_df.columns):
         raise ValueError("Train and validation columns differ")
 
