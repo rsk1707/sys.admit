@@ -244,6 +244,46 @@ cost model, unlike `cluster3`'s partial (~27-57%) miss rate.
 
 Write-cost conflict sweep also generated (`results/real_trace/real_write_cost_conflicts.csv`) but not yet summarized here.
 
+### Finding 9: proof-of-concept real-data model (RQ1/RQ3) -- hit-benefit transfers across clusters, byte-benefit does not
+
+`scripts/train_real.py`: trained the same shared-MLP architecture used for
+the synthetic checkpoint result (10->64->2, here 9->64->2 after excluding
+`cache_capacity` -- see below) on `cluster3`'s complete real labels,
+checked against `cluster10`'s partial-window labels. One training cluster,
+one (partial) check cluster -- illustrative proof of concept only, not a
+generalization claim with statistical power.
+
+First run produced nonsensical results (`cluster10` MLP RMSE in the
+hundreds of thousands) traced to `cache_capacity` being a degenerate
+feature: constant within any single-capacity trace run (12673 for
+`cluster3`, 55068 for `cluster10`), so it has ~zero variance at training
+time and produces a wildly out-of-distribution normalized value when
+evaluated against a different cluster's different constant capacity. Not
+an issue for the synthetic pipeline, which pools traces across three
+capacities and gives this feature real variance there. Fixed by excluding
+`cache_capacity` from the feature set for this specific cross-cluster
+comparison (9 features, 770 parameters).
+
+After the fix:
+
+| split | target | Constant RMSE | MLP RMSE |
+|---|---|---:|---:|
+| cluster3 (train) | net_hit_benefit | 1.0943 | 1.0196 |
+| cluster3 (train) | net_byte_hit_benefit | 256.7632 | 256.3267 |
+| cluster10 (partial, illustrative) | net_hit_benefit | 0.6622 | 0.3435 |
+| cluster10 (partial, illustrative) | net_byte_hit_benefit | 11.6604 | 76.2800 |
+
+**Hit-benefit prediction transfers across clusters** (MLP beats constant by
+~48% on `cluster10`, despite never training on it). **Byte-benefit
+prediction does not** (MLP is ~6.5x worse than constant on `cluster10`).
+Consistent, explainable story: the model learned a hit-to-byte scaling
+relationship calibrated to `cluster3`'s real object-size diversity (mean
+~111 bytes, Finding 5); applied to `cluster10`'s near-uniform ~22-byte
+objects (Finding 4), that scaling overshoots badly. This directly connects
+Findings 4, 5, and 8 -- object-size-distribution shift across clusters
+appears to be the specific mechanism limiting byte-benefit generalization,
+while hit-benefit generalization looks comparatively robust.
+
 ## Open questions / next steps
 
 - Confirm `cluster3`'s streaming run actually completes; record final
