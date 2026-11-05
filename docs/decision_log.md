@@ -284,6 +284,28 @@ Findings 4, 5, and 8 -- object-size-distribution shift across clusters
 appears to be the specific mechanism limiting byte-benefit generalization,
 while hit-benefit generalization looks comparatively robust.
 
+### Finding 10: `extract_features()` has the same O(n^2)-shaped scaling problem as the counterfactual-generation deepcopy issue -- flagged for future work, not fixed today
+
+`evaluate_policies.py`'s `LearnedAdmission` policy (the mechanism behind
+synthetic Experiment 3, end-to-end admission trade-offs) calls
+`extract_features()` on every cache miss. That function rebuilds a full
+frequency dictionary and scans for matching keys over the **entire
+accumulated history** (`core.py`'s `extract_features`), not a bounded
+window -- cost scales with how far into the trace a miss occurs. On
+10,000-request synthetic traces this was never visible. On real traces at
+real scale (hundreds of thousands of requests, real clusters' high miss
+rates), this is structurally the same class of problem as Finding 7's
+`copy.deepcopy` issue, just in a different function, and would very likely
+reproduce a similar multi-hour blowup if run on a full-scale real trace.
+
+**Decision: not fixing this today.** Scoped around it for the immediate
+real-data end-to-end evaluation (small replay window, see below) rather
+than re-architecting `extract_features()` under time pressure. This is
+explicitly flagged as a known limitation and a concrete item to raise with
+the professor if this project extends toward a paper -- a bounded-window or
+incrementally-maintained frequency structure would be the right fix, but
+that is nontrivial enough to warrant discussion rather than a rushed patch.
+
 ## Open questions / next steps
 
 - Confirm `cluster3`'s streaming run actually completes; record final
