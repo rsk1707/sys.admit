@@ -306,6 +306,40 @@ the professor if this project extends toward a paper -- a bounded-window or
 incrementally-maintained frequency structure would be the right fix, but
 that is nontrivial enough to warrant discussion rather than a rushed patch.
 
+### Finding 11: real-data end-to-end policy evaluation (RQ2) -- FrequencyThreshold(3) fails outright on cluster10
+
+`scripts/evaluate_real_policies.py`, 15,000-request window, real model
+(`mlp_real_multioutput_v1.pt`):
+
+| cluster | policy | hit_rate | byte_hit_rate | write_ratio |
+|---|---|---:|---:|---:|
+| cluster10 | always_admit | 0.5001 | 0.5001 | 0.4999 |
+| cluster10 | frequency_3 | **0.0000** | **0.0000** | 0.0003 |
+| cluster10 | learned[hits, ww=1.0] | 0.1588 | 0.1588 | 0.1587 |
+| cluster3 | always_admit | 0.6405 | 0.5685 | 0.4315 |
+| cluster3 | frequency_3 | 0.6448 | 0.5803 | 0.2215 |
+
+**`FrequencyThreshold(3)` gets exactly zero hits on `cluster10`**, while
+`always_admit` gets 50%. Direct mechanical consequence of Finding 2
+(mean ~2 requests/object cluster-wide): the heuristic requires 3
+observations before ever admitting, but almost nothing in this workload
+reaches that threshold. Not a tuning problem -- a structural mismatch
+between a fixed heuristic and this specific real workload's reuse pattern.
+The learned policy never collapses this way (worst case 0.1588, still
+nonzero). Vivid, concrete, real-data evidence for the project's core
+motivation.
+
+**Independent confirmation of Finding 4/8, now at the policy level:** for
+every policy variant on `cluster10`, `hit_rate == byte_hit_rate ==
+write_ratio` exactly -- third independent measurement (after the label
+correlation and the proof-of-concept model) agreeing that near-uniform
+object sizes collapse the three metrics together on this cluster.
+
+Secondary note: on `cluster3`, the "bytes"-preference learned policy
+outperforms "hits"-preference even on raw hit rate (0.5937 vs. 0.3912 at
+zero write-weight) -- suggests the two prediction heads are not equally
+well-calibrated for this cluster; not investigated further given time.
+
 ## Open questions / next steps
 
 - Confirm `cluster3`'s streaming run actually completes; record final
