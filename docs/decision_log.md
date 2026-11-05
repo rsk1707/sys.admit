@@ -340,6 +340,63 @@ outperforms "hits"-preference even on raw hit rate (0.5937 vs. 0.3912 at
 zero write-weight) -- suggests the two prediction heads are not equally
 well-calibrated for this cluster; not investigated further given time.
 
+### Finding 12: cluster45 (third, intermediate cluster) results across all three real-data analyses -- a more complex picture than "intermediate" implies
+
+**RQ2 label analysis** (`analyze_real_objectives.py`, 95,000 examples from
+the walltime-capped run):
+
+| cluster | correlation | sign-disagreement | zero-label rate |
+|---|---:|---:|---:|
+| cluster10 | 1.0000 | 0.00% | 50.00% |
+| cluster45 | 0.5442 | 0.0295% | 61.52% / 61.50% |
+| cluster3 | 0.459 | 2.01% | 54.79% / 53.05% |
+
+Not uniformly intermediate: correlation sits between the other two but much
+closer to cluster3; sign-disagreement is almost identical to cluster10's
+near-zero; zero-label rate exceeds *both* reference clusters rather than
+falling between them. Being intermediate on churn/object-size inputs
+(Finding 5 profiling) did not produce intermediate behavior on every
+downstream objective-relationship metric -- the mapping from workload
+characteristics to objective divergence is more complex than a single
+churn or size axis captures.
+
+**RQ1/RQ3 proof-of-concept model** (`train_real.py`, trained on cluster3,
+checked against cluster45):
+
+| target | cluster45 Constant RMSE | cluster45 MLP RMSE |
+|---|---:|---:|
+| net_hit_benefit | 0.6998 | 0.7359 (worse) |
+| net_byte_hit_benefit | 48.2838 | 50.7780 (worse) |
+
+Unlike cluster10's split result (hit-benefit transfers well, +48%;
+byte-benefit fails badly, -6.5x), cluster45 shows the model modestly
+*underperforming* the constant-mean baseline on **both** targets (~5%
+worse each). Not a midpoint between cluster10's extremes -- a third,
+distinct pattern. This weakens the clean "object-size-shift specifically
+breaks byte-benefit transfer" mechanism proposed from cluster10 alone;
+with a third data point, the simple story does not fully hold. Reinforces
+why this was framed as illustrative proof of concept throughout, not a
+generalization claim.
+
+**End-to-end policy evaluation** (`evaluate_real_policies.py`, 15,000-request
+window):
+
+| cluster | always_admit hit_rate | frequency_3 hit_rate |
+|---|---:|---:|
+| cluster10 | 0.5001 | 0.0000 |
+| cluster45 | 0.4735 | 0.2051 |
+| cluster3 | 0.6405 | 0.6448 |
+
+`FrequencyThreshold(3)`'s catastrophic failure is cluster10-specific, not
+a general real-data phenomenon -- on cluster45 it reaches 20.51% hit rate,
+well below always_admit but nothing like cluster10's exact zero. Useful
+contrast: confirms the cluster10 result is a genuine consequence of that
+cluster's extreme sparsity (Finding 2), not evidence that heuristics fail
+on any real workload. Also: hit_rate != byte_hit_rate on cluster45 (e.g.
+always_admit 0.4735 vs 0.4535), unlike cluster10's exact equality
+everywhere -- consistent with cluster45's genuine, if modest, size
+diversity (Finding 5 profiling).
+
 ## Open questions / next steps
 
 - Confirm `cluster3`'s streaming run actually completes; record final
