@@ -142,11 +142,115 @@ eviction age on `cluster10` except at capacities smaller than those tested
 here -- state this explicitly in the report's limitations, do not paper
 over it.
 
+### Finding 7: per-example counterfactual-generation cost grows with trace depth, not just horizon -- `cluster10` likely cannot finish its full window in the available walltime
+
+Initial production run of `generate_dataset()` on real data used
+`copy.deepcopy` for cache/policy cloning (since fixed, see below) and
+stalled for 2+ hours on `cluster3` alone with no completion -- diagnosed via
+`top` on the compute node: `%CPU` ~100, `RES` tiny (~175MB), ruling out
+both "stuck/blocked" and "swapping." It was simply far slower than
+expected, with no way to tell how close to finishing it was (the original
+script only wrote output once, at the end).
+
+Fixed two `copy.deepcopy` calls in `core.py` (`FrequencyThreshold.clone()`,
+`LRUCache.clone()`) to shallow copies -- behaviorally identical since all
+keys/values involved are immutable, but avoids deepcopy's much higher
+per-call overhead. Verified via full unit test suite (all passing) before
+deploying. Also rebuilt the generation script to stream rows to disk
+incrementally with periodic progress logging, instead of writing
+everything at the end -- both so a walltime cutoff still leaves usable
+partial results, and so we are never again blind to actual progress.
+
+Even with the fix, measured per-example cost on `cluster3` is NOT constant
+-- it climbs as the trace progresses:
+
+| examples | cumulative position | incremental rate (ms/example) |
+|---:|---:|---:|
+| 0-5,000 | 13,236 | 3.36 |
+| 5,000-10,000 | 39,837 | 8.28 |
+| 10,000-15,000 | 54,208 | 11.72 |
+| 15,000-20,000 | 72,446 | 14.82 |
+| 20,000-25,000 | 94,958 | 19.70 |
+| 25,000-30,000 | 129,677 | 25.48 |
+
+Consistent with `FrequencyThreshold`'s `Counter` growing with trace depth
+(more unique objects seen -> bigger object to copy on every eligible miss,
+even with the cheaper shallow-copy fix). A cleaner metric -- seconds per
+1,000 trace positions covered -- stabilized around ~4.0-4.4 s/1,000
+positions over the last several chunks, giving a rough estimate of
+35-60 minutes remaining for `cluster3`'s full 500k-request window as of
+this writing.
+
+**Implication for `cluster10`:** it has ~22x more unique objects by
+position 500,000 than `cluster3` (250,015 vs. 11,400). If cost scales with
+Counter size as the evidence suggests, `cluster10`'s full window is
+unlikely to complete within available walltime. **Decision:** do not
+restart it with a smaller window mid-run (wastes already-sunk time); let
+it run until walltime cutoff and use whatever rows streamed to disk as a
+documented partial-window result for `cluster10`, rather than forcing full
+completion. State this explicitly as a limitation, not a silently smaller
+dataset.
+
+### Finding 8: Real-data RQ2 results (feedback items 2 and 3, answered with real numbers)
+
+`scripts/analyze_real_objectives.py`, run on the completed real-trace label
+CSVs:
+
+| cluster | samples | correlation | sign-disagreement % | hit-zero % | byte-zero % |
+|---|---:|---:|---:|---:|---:|
+| cluster10 | 285,000 | 1.0000 | 0.00 | 50.00 | 50.00 |
+| cluster3 | 133,153 | 0.4590 | 2.0105 | 54.79 | 53.05 |
+
+Synthetic validation comparison (Section 3.2 of the checkpoint report):
+median correlation ~0.84, median sign-disagreement ~0.20%.
+
+**`cluster10`'s perfect correlation directly confirms Finding 4** (near-
+uniform ~22-byte objects): with object sizes this close to constant,
+byte-benefit is essentially hit-benefit scaled by a constant, so the two
+objectives are mathematically inseparable here. Honest implication: a
+multi-objective model offers no real advantage over a single-objective one
+on a workload like this -- a disclosed negative result, not a flaw in the
+method.
+
+**`cluster3`'s correlation (0.459) is roughly half of the synthetic median,
+and its sign-disagreement rate (2.01%) is ~10x the synthetic median.**
+Direct evidence that synthetic data (feedback item 2's concern) understated
+how independent hit-rate and byte-rate objectives can be on real workloads
+with genuine size diversity (Finding 5). This is the clearest empirical
+support yet for the project's core RQ2 premise, and it required real
+production data to surface -- the synthetic Zipf traces did not expose it.
+
+**Zero-label rate (feedback item 3) is substantial on both real clusters**
+(50.00% / 54.79%), directly answering "check the label distribution" with a
+measured number instead of a guess, consistent with Finding 2's
+cluster-wide ~2 requests/object sparsity.
+
+**Combined interpretation:** whether multi-objective admission modeling is
+worthwhile appears to depend on object-size heterogeneity in the workload --
+a nuanced finding neither cluster alone would support.
+
+**Confirmed: `cluster10`'s 285,000 examples are a partial window, not the
+full 500,000-request target.** Last row's `trace_position = 285,004` --
+cut off by the 11-hour walltime at 57.0% of the intended window. Must be
+described as a partial-window result in any writeup (consistent with the
+disclosed limitation in Finding 7), not implied as complete. Also notable:
+285,000 examples from only 285,004 positions processed means an eligible-
+miss rate of ~100% on `cluster10` -- essentially every request was a cache
+miss, consistent with a ~2,500-object cache against an already ~142,500-
+object catalog at this point and the cluster-wide near-one-hit-wonder
+pattern (Finding 2). This also explains the extreme runtime: every request
+triggering a full counterfactual computation is the worst case for this
+cost model, unlike `cluster3`'s partial (~27-57%) miss rate.
+
+Write-cost conflict sweep also generated (`results/real_trace/real_write_cost_conflicts.csv`) but not yet summarized here.
+
 ## Open questions / next steps
 
-- Run a calibration pass of `generate_dataset()` (unchanged) on real data
-  with `horizon=500` to get actual wall-clock timing before committing to
-  the full real-trace label generation run.
+- Confirm `cluster3`'s streaming run actually completes; record final
+  example count and total time.
+- Once walltime is reached (or the run completes) for `cluster10`, record
+  how many requests/examples were actually covered before stating results
+  based on it -- do not imply full-window coverage if it was cut short.
 - Run the label-sparsity diagnostic (feedback item 3) on real labels before
   trusting any RMSE/correlation numbers from them.
 - Add decision-level evaluation (match rate / AUC, feedback item 6) --
