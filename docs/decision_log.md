@@ -397,6 +397,27 @@ always_admit 0.4735 vs 0.4535), unlike cluster10's exact equality
 everywhere -- consistent with cluster45's genuine, if modest, size
 diversity (Finding 5 profiling).
 
+### Finding 13: label generation made resumable; full-scale `cluster10`/`cluster45` runs restarted
+
+With a multi-day window now available (vs. the earlier hours-scale crunch),
+replaced the one-off per-cluster inline sbatch scripts with
+`scripts/generate_real_labels.py` -- same streaming-write behavior as
+before, but now detects an existing partial output CSV, repairs it if the
+last row was truncated by a walltime kill, and resumes from the next
+unlabeled position instead of restarting at 0. Verified correct before
+deploying: killed a local synthetic-trace run mid-write, resumed it, and
+confirmed the result is byte-for-byte identical to an uninterrupted run of
+the same trace.
+
+`cluster10` (`slurm/cluster10_finish.sbatch`) and `cluster45`
+(`slurm/cluster45_finish.sbatch`) resubmitted targeting their original full
+500,000-request windows, now resuming from trace_position 285,004 and
+wherever `cluster45` last left off, respectively, rather than from scratch.
+Open: confirm the account's actual partition walltime max (`sinfo -p
+standard -o "%P %l"`) -- the `4-00:00:00` requested is a placeholder, and
+if the real limit is shorter, resubmitting the identical sbatch script
+continues correctly without any manual bookkeeping.
+
 ## Open questions / next steps
 
 - Confirm `cluster3`'s streaming run actually completes; record final
