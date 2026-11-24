@@ -671,6 +671,55 @@ model retraining (~93-104s CPU) does not imply cheap end-to-end online
 retraining for us, since fresh labels -- not just fresh model fits -- are
 the expensive part, and nothing in this survey solves that for us.
 
+### Finding 19: measured inference cost -- the model is cheap, `extract_features()` is the deployment blocker (confirms Finding 10 with numbers)
+
+`scripts/measure_inference_cost.py` run on Great Lakes (cluster3):
+
+| measurement | result |
+|---|---:|
+| Model forward pass (batch 1) | mean 100.84us, median 99.12us, p99 125.05us |
+| Model memory | 770 params, 3,168 bytes raw (params+normalization), 7,533-byte checkpoint file |
+| `extract_features()` @ history=1,000 | 0.620 ms/call |
+| `extract_features()` @ history=10,000 | 6.310 ms/call |
+| `extract_features()` @ history=50,000 | 35.350 ms/call |
+| `extract_features()` @ history=100,000 | 69.210 ms/call |
+| `extract_features()` @ history=200,000 | 140.043 ms/call |
+| `extract_features()` @ history=500,000 | 358.219 ms/call |
+| End-to-end per-decision latency, replay window=15,000 (9,136 decisions) | mean 5,624.96us, median 5,762.40us, p99 10,637.37us, max 12,665.09us |
+
+**The scaling is clean and linear**: dividing each `extract_features()`
+measurement by its history length gives ~0.62-0.72us/history-item at
+every scale tested (1K through 500K) -- confirms Finding 10's O(n)
+single-call scan directly, not just by inference. At history=500,000, a
+**single** call costs ~3,550x the model's own inference time (358ms vs.
+101us) -- the model was never the bottleneck; this quantifies it.
+
+**Why this is more urgent than it might look**: even at a modest
+15,000-request window, end-to-end per-decision latency is already
+5.6ms mean / 10.6ms p99 -- comparable in magnitude to Baleen's own
+disk-I/O comparison point (10-70ms), meaning our feature-extraction cost
+would NOT be "in the noise" the way every surveyed system achieved, even
+at trivially small scale. At realistic production history lengths
+(500K+), a single decision (358ms) would be 5-35x *worse* than a slow
+disk fetch -- the dominant cost by far, not a negligible one. As
+currently implemented, this would not be deployable at production scale;
+this is specific to `extract_features()`, not the model.
+
+**Model-vs-RL-Cache caveat, stated honestly**: RL-Cache's 16us(CPU)/
+4us(GPU) is measured at batch=4096; our 101us is unbatched (batch=1). A
+~100us single-call cost for a 770-param MLP is consistent with per-call
+framework dispatch overhead dominating at batch size 1, not evidence our
+model is inherently slower -- batching would likely close most of this
+gap, matching rather than contradicting RL-Cache's own pattern. Flagged
+so this isn't overclaimed either direction.
+
+**Literature-grounded fix, read directly off the measured curve, not yet
+implemented**: capping `extract_features()`'s history scan to a fixed
+recent window (e.g. 10,000) would hold its cost flat at ~6.3ms
+*regardless of cache age*, instead of growing without bound -- the same
+"bound or cache the expensive part" pattern LAH and LLAMA use (Finding 18
+survey), now justified by our own numbers rather than by analogy alone.
+
 ## Open questions / next steps
 
 - cluster3's completeness-label off-by-one (Finding 14) is believed
