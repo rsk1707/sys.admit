@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Train a consequence-prediction MLP on real Twitter-trace labels.
 
-Proof-of-concept only: trains on cluster3 (complete real-trace labels,
-133,153 examples, full 500,000-request window) and checks against cluster10
-(partial real-trace labels, 285,000 examples from a walltime-truncated
-285,004/500,000-request window). With exactly one cluster on each side,
-this is NOT a generalization claim -- it is an illustrative check that the
-same architecture and training recipe used on synthetic data
-(scripts/train.py) produces a sane model on real labels.
+Proof-of-concept only: trains on cluster3's real labels and checks against
+cluster10 and cluster45. With exactly one training cluster, this is NOT a
+generalization claim -- it is an illustrative check that the same
+architecture and training recipe used on synthetic data (scripts/train.py)
+produces a sane model on real labels.
+
+Completeness of each cluster's window (complete vs. still-partial, e.g.
+if a label-generation job is walltime-capped mid-run) is detected from the
+actual data at runtime, not hardcoded -- see completeness_label() below.
 
 Mirrors scripts/train.py's model, normalization, and training loop exactly,
 using the same hyperparameters actually used for the checkpoint report
@@ -55,6 +57,20 @@ EPOCHS = 1000
 PATIENCE = 50
 LR = 1e-3
 MIN_DELTA = 1e-5
+
+
+def completeness_label(df, cluster_name, target_window=500_000, horizon=500):
+    """Describe whether a cluster's label CSV covers its full intended
+    window, determined from the data itself (max trace_position) rather
+    than a hardcoded claim that can go stale once a partial run finishes."""
+    max_labelable_position = target_window - horizon - 1
+    last_position = int(df["trace_position"].max())
+    if last_position >= max_labelable_position:
+        return f"{cluster_name} (complete, {target_window:,}-request window)"
+    return (
+        f"{cluster_name} (PARTIAL, {last_position + 1:,}/"
+        f"{target_window:,}-request window -- illustrative only)"
+    )
 
 
 def build_model(input_dim, hidden_dim, output_dim):
@@ -120,10 +136,13 @@ def main():
     if not all(np.isfinite(a).all() for a in (X_train, X_val, y_train, y_val)):
         raise ValueError("Nonfinite values in features or labels")
 
-    print(f"Train (cluster3, complete 500000-request window): {len(X_train):,} samples")
-    print(f"'Validation' (cluster10, PARTIAL 285004/500000-request window -- illustrative only): {len(X_val):,} samples")
+    train_label = completeness_label(train_df, "cluster3")
+    val_label = completeness_label(val_df, "cluster10")
+    print(f"Train ({train_label}): {len(X_train):,} samples")
+    print(f"'Validation' ({val_label}): {len(X_val):,} samples")
     for name, df in extra_check_dfs.items():
-        print(f"Additional check ({name}): {len(df):,} samples")
+        extra_label = completeness_label(df, name)
+        print(f"Additional check ({extra_label}): {len(df):,} samples")
 
     feature_mean = X_train.mean(axis=0)
     feature_std = X_train.std(axis=0)
@@ -191,11 +210,11 @@ def main():
     print(f"Training time: {training_seconds:.2f} seconds")
 
     report_metrics(
-        "Training (cluster3)", model, X_train_t, y_train_t,
+        f"Training ({train_label})", model, X_train_t, y_train_t,
         TARGET_NAMES, target_mean, target_std,
     )
     report_metrics(
-        "'Validation' (cluster10, partial window -- illustrative only)",
+        f"'Validation' ({val_label})",
         model, X_val_t, y_val_t, TARGET_NAMES, target_mean, target_std,
     )
     for name, df in extra_check_dfs.items():
@@ -204,7 +223,7 @@ def main():
         X_extra_t = torch.from_numpy((X_extra - feature_mean) / feature_std)
         y_extra_t = torch.from_numpy((y_extra - target_mean) / target_std)
         report_metrics(
-            f"Additional check ({name}, illustrative only)",
+            f"Additional check ({completeness_label(df, name)})",
             model, X_extra_t, y_extra_t, TARGET_NAMES, target_mean, target_std,
         )
 
@@ -227,8 +246,8 @@ def main():
             "continuation": "FrequencyThreshold(3)",
             "best_epoch": best_epoch,
             "val_normalized_mse": best_val_loss,
-            "train_source": "cluster3 (complete, 500000-request window)",
-            "val_source": "cluster10 (PARTIAL, 285004/500000-request window)",
+            "train_source": train_label,
+            "val_source": val_label,
             "seed": SEED,
             "training_seconds": training_seconds,
             "parameter_count": parameter_count,
@@ -237,8 +256,9 @@ def main():
     )
     print(f"\nModel saved to {OUTPUT_PATH}")
     print(
-        "NOTE: proof-of-concept only -- one training cluster, one partial-window "
-        "check cluster. Not a generalization claim."
+        "NOTE: proof-of-concept only -- one training cluster (see completeness "
+        "labels above for each cluster's actual window coverage). Not a "
+        "generalization claim."
     )
 
 
