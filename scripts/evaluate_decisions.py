@@ -21,6 +21,17 @@ cluster, matching the deployment scenario RQ3 is actually testing.
 Pure label-level computation (no trace replay), so this is cheap -- no
 extract_features() cost caveat applies here.
 
+Also reports a nonzero-only variant of match_rate and AUC alongside the
+all-rows numbers, addressing feedback item 3's zero-label concern applied
+directly to this metric: at write_weight=0, a large fraction of rows have
+u_true exactly 0 (no counterfactual difference between admit and reject),
+and a continuous model output essentially never lands exactly on 0 --
+so every zero-true-utility row is mechanically a "mismatch" for
+match_rate, and gets folded into AUC's negative class, regardless of
+whether the model is any good. The nonzero-only columns strip those rows
+out to show the model's actual decision-level skill on the rows where the
+label carries real information.
+
 Run from the repository root:
     PYTHONPATH=src python scripts/evaluate_decisions.py
 """
@@ -141,19 +152,43 @@ def main():
             )
             # Same sign convention as analyze_real_objectives.py's
             # sign_difference_pct: np.sign(0) == 0 is its own class, so a
-            # true-zero vs. a nonzero prediction counts as a mismatch.
+            # true-zero vs. a nonzero prediction counts as a mismatch. At
+            # write_weight=0 a large share of rows have u_true exactly 0
+            # (feedback item 3's zero-label concern): those rows can NEVER
+            # match, since a continuous model output is essentially never
+            # exactly 0, which mechanically caps match_rate regardless of
+            # model quality. Report both the all-rows number and a
+            # nonzero-only number restricted to rows where the label
+            # actually implies a preference, so the zero-driven floor is
+            # visible rather than silently baked into one number.
+            zero_mask = u_true == 0
+            zero_pct = 100 * float(np.mean(zero_mask))
+            nonzero_mask = ~zero_mask
+
             match_rate = float(np.mean(np.sign(u_pred) == np.sign(u_true)))
+            match_rate_nonzero = (
+                float(np.mean(np.sign(u_pred[nonzero_mask]) == np.sign(u_true[nonzero_mask])))
+                if nonzero_mask.any() else float("nan")
+            )
             auc = roc_auc(u_true > 0, u_pred)
+            auc_nonzero = (
+                roc_auc(u_true[nonzero_mask] > 0, u_pred[nonzero_mask])
+                if nonzero_mask.any() else float("nan")
+            )
             record = dict(
                 cluster=cluster_name, preference=preference, write_weight=write_weight,
-                samples=len(df), match_rate=match_rate, auc=auc,
+                samples=len(df), zero_utility_pct=zero_pct,
+                match_rate=match_rate, match_rate_nonzero=match_rate_nonzero,
+                auc=auc, auc_nonzero=auc_nonzero,
                 true_admit_pct=100 * float(np.mean(u_true > 0)),
                 pred_admit_pct=100 * float(np.mean(u_pred > 0)),
             )
             records.append(record)
             print(
                 f"{cluster_name} [{preference}, ww={write_weight}]: "
-                f"match_rate={match_rate:.4f} auc={auc:.4f} "
+                f"zero_utility={zero_pct:.1f}% "
+                f"match_rate={match_rate:.4f} (nonzero-only={match_rate_nonzero:.4f}) "
+                f"auc={auc:.4f} (nonzero-only={auc_nonzero:.4f}) "
                 f"true_admit={record['true_admit_pct']:.1f}% "
                 f"pred_admit={record['pred_admit_pct']:.1f}%",
                 flush=True,
