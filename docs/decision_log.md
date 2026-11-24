@@ -740,3 +740,19 @@ survey), now justified by our own numbers rather than by analogy alone.
 - Pool multiple training clusters for a genuine RQ1/RQ3 generalization
   claim (currently one training cluster only) -- explicitly deferred by
   the user to later in the week, lowest priority among open items.
+- **Bound `extract_features()`'s history scan to a fixed recent window
+  (Finding 10, quantified in Finding 19) -- not yet implemented, named as
+  remaining work in today's report.** Concretely: `historical_frequency`,
+  `decayed_frequency`, `mean_interarrival`, and the eviction-victim
+  calculation (`eviction_victim_bytes`/`eviction_victim_frequency`) in
+  `src/cache_research/core.py` currently scan the *entire* `history`
+  argument every call; only `recent_frequency` is already bounded
+  (`history[-recent_window:]`). Applying the same bounding (e.g. cap at
+  the last 10,000 requests) to the other four would hold per-call cost
+  flat at ~6.3ms regardless of cache age, per Finding 19's measured
+  curve, instead of growing unboundedly (358ms at history=500,000).
+  Needs a decision on window size and whether/how it changes label
+  semantics before touching code (a bounded historical_frequency is a
+  different quantity than an unbounded one, not just a faster version of
+  the same one) -- flag this explicitly before implementing, don't
+  silently redefine the feature.
