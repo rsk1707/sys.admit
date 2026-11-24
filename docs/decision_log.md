@@ -636,6 +636,41 @@ rigid, non-adaptive admission heuristic.
 Not yet drafted into actual report prose -- this is the agreed content
 and framing, still to be written into the report document itself.
 
+### Finding 18: inference-cost/deployment literature survey, and a measurement script for our own numbers
+
+Full per-paper detail (20 papers: TinyLFU/AdaptSize/RL-Cache/Darwin/
+CacheSack/Baleen from our own proposal's related work, plus 16 read in
+class) lives in [`docs/inference_cost_survey.md`](inference_cost_survey.md)
+-- kept deliberately detailed, including confidence caveats on which
+numbers are primary-sourced vs. secondary/unconfirmed, so it can be mined
+further after the report deadline rather than re-researched from scratch.
+
+Headline cross-cutting patterns: (1) ML overhead is always justified
+*relatively* (vs. disk I/O, vs. a prior costlier approach), never in
+isolation; (2) the dominant mitigation for expensive per-request
+computation is moving it off the hot path / decoupling decision cadence
+from request cadence, not shrinking the model; (3) online-retraining
+cadence in the literature spans minutes (CacheSack: 5 min, Autothrottle:
+1 min) to never (LAH: trained once as a zero-shot foundation model), set
+by drift speed and retraining cost, not a universal constant; (4)
+RL-Cache's 16us/4us-per-request (batch=4096) is the one directly
+comparable number, since it's the only other learned cache-admission
+system surveyed.
+
+`scripts/measure_inference_cost.py` (new, not yet run) measures our own
+numbers to compare against this literature: model-only inference latency
+(batch size 1), model memory footprint, `extract_features()`'s cost as a
+function of history length (1K-500K, turning the known-but-unmeasured
+Finding 10 scaling issue into an actual curve), and end-to-end
+per-decision latency in a real replay.
+
+**Genuine limitation surfaced, not papered over**: none of the surveyed
+systems have an equivalent of our counterfactual label-generation step
+(replaying `horizon=500` future requests per candidate decision). Cheap
+model retraining (~93-104s CPU) does not imply cheap end-to-end online
+retraining for us, since fresh labels -- not just fresh model fits -- are
+the expensive part, and nothing in this survey solves that for us.
+
 ## Open questions / next steps
 
 - cluster3's completeness-label off-by-one (Finding 14) is believed
