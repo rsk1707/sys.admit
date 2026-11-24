@@ -13,7 +13,7 @@ Feedback received on the Checkpoint 1 progress report.
 | 1 | Liked the counterfactual label handling and the Flashield discussion | No action needed |
 | 2 | Synthetic workload (fixed Zipf, 1K objects) may be too easy to tell policies apart; a good frequency threshold can just protect the known-popular set. Admission matters most under churn (new objects becoming popular, one-hit wonders, shifting popularity). Add churn to the synthetic generator; make sure real-trace windows actually exercise it. | **In progress.** Confirmed real clusters do exhibit churn, but it is highly cluster-dependent (see Finding 3). Synthetic-generator churn addition not started. |
 | 3 | Check the label distribution; under the Zipf settings most objects are requested less than once per 100 requests, so many `net_hit_benefit`/`net_byte_hit_benefit` labels are probably zero -- this would explain RMSE barely beating the constant-mean baseline. | **Done** -- see Finding 16. Zero rate is 50-61% across real clusters (Finding 8), confirmed worse than synthetic as expected. Applied directly to the decision-level metrics: explains part of the earlier weak in-sample hit-benefit AUC, but not the byte-benefit failure, which survives zero-exclusion. |
-| 4 | Give RQ1 a concrete systems scenario. | Not started (report writing, not pipeline). |
+| 4 | Give RQ1 a concrete systems scenario. | **Decided** (report writing, not yet drafted into the report itself). Scenario below. |
 | 5 | Twitter traces are in-memory (DRAM); write cost matters more for flash caches. Either justify write cost for DRAM or add flash-cache traces (e.g. Meta CacheLib, cacheMon collection). | **Decided:** reframe write cost for DRAM in the next report update. Add Meta CacheLib (flash, same `oracleGeneral` format, no new decoder needed) as a named "future work" item for the following checkpoint. |
 | 6 | Since admission depends on the sign of U, evaluate the predictor on decisions too (admit/reject match rate vs. label, or AUC for "admitting helps"), not just RMSE. | **Done** -- see Finding 15. Confirms the concern directly: RMSE understated at least one real failure (cluster45 bytes, AUC 0.37, below random). |
 | 7 | The 100-request horizon may be short relative to typical eviction age. Compare against actual eviction age per configuration and try longer horizons. | **Not started**, blocked on finalizing which cluster(s)/window(s) to use first. |
@@ -603,6 +603,38 @@ universal caching principle" is not a correct explanation, since frequency
 itself inverts direction. Whatever the model is actually keying on to get
 cluster10 right is not fully traced -- an open question, not a resolved
 mechanism.
+
+### Finding 17: RQ1 concrete scenario decided (feedback item 4)
+
+Report-writing decision, not a new experiment -- anchoring RQ1's abstract
+capability claim ("one model, multiple objectives, no retraining") to a
+result already measured rather than a hypothetical.
+
+**Primary scenario, built on the mid-trace switch result (Finding 15):**
+
+> A cache operator runs an admission policy tuned to maximize hit rate.
+> Later, priorities shift -- a new billing model changes backend egress
+> costs, or flash wear becomes the binding constraint -- and minimizing
+> bytes served (or written) now matters more than raw hit count. Under a
+> conventional learned admission policy, this means retraining from
+> scratch: new labeled data, a new training run, redeployment. Under this
+> project's approach, the predictor never changes -- the operator flips
+> three weights in the decision layer, and the system immediately starts
+> behaving like a bytes-optimized cache. We demonstrated this directly: a
+> single continuous replay starting with hits-only weights, switched to
+> bytes-only weights mid-stream on the same frozen model and the same
+> cache state, converges to the same hit rate/byte hit rate/write ratio
+> (0.619/0.561/0.240) that a policy trained fresh for "bytes" from an
+> empty cache achieves (0.619/0.566/0.243) -- no retraining step at all.
+
+**Secondary, supporting motivation (not a substitute -- illustrates why
+flexibility matters, not RQ1's no-retraining claim specifically):** the
+`FrequencyThreshold(3)` catastrophic failure on cluster10 (exact 0% hit
+rate under extreme churn, Finding 12) as a vivid example of the risk of a
+rigid, non-adaptive admission heuristic.
+
+Not yet drafted into actual report prose -- this is the agreed content
+and framing, still to be written into the report document itself.
 
 ## Open questions / next steps
 
