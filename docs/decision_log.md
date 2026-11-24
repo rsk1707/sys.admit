@@ -12,7 +12,7 @@ Feedback received on the Checkpoint 1 progress report.
 |---|---|---|
 | 1 | Liked the counterfactual label handling and the Flashield discussion | No action needed |
 | 2 | Synthetic workload (fixed Zipf, 1K objects) may be too easy to tell policies apart; a good frequency threshold can just protect the known-popular set. Admission matters most under churn (new objects becoming popular, one-hit wonders, shifting popularity). Add churn to the synthetic generator; make sure real-trace windows actually exercise it. | **In progress.** Confirmed real clusters do exhibit churn, but it is highly cluster-dependent (see Finding 3). Synthetic-generator churn addition not started. |
-| 3 | Check the label distribution; under the Zipf settings most objects are requested less than once per 100 requests, so many `net_hit_benefit`/`net_byte_hit_benefit` labels are probably zero -- this would explain RMSE barely beating the constant-mean baseline. | **Not started on real data.** Expect it to be worse, not better, than synthetic -- see Finding 1 (mean ~2 requests/object cluster-wide). |
+| 3 | Check the label distribution; under the Zipf settings most objects are requested less than once per 100 requests, so many `net_hit_benefit`/`net_byte_hit_benefit` labels are probably zero -- this would explain RMSE barely beating the constant-mean baseline. | **Done** -- see Finding 16. Zero rate is 50-61% across real clusters (Finding 8), confirmed worse than synthetic as expected. Applied directly to the decision-level metrics: explains part of the earlier weak in-sample hit-benefit AUC, but not the byte-benefit failure, which survives zero-exclusion. |
 | 4 | Give RQ1 a concrete systems scenario. | Not started (report writing, not pipeline). |
 | 5 | Twitter traces are in-memory (DRAM); write cost matters more for flash caches. Either justify write cost for DRAM or add flash-cache traces (e.g. Meta CacheLib, cacheMon collection). | **Decided:** reframe write cost for DRAM in the next report update. Add Meta CacheLib (flash, same `oracleGeneral` format, no new decoder needed) as a named "future work" item for the following checkpoint. |
 | 6 | Since admission depends on the sign of U, evaluate the predictor on decisions too (admit/reject match rate vs. label, or AUC for "admitting helps"), not just RMSE. | **Done** -- see Finding 15. Confirms the concern directly: RMSE understated at least one real failure (cluster45 bytes, AUC 0.37, below random). |
@@ -542,6 +542,68 @@ trace itself drifts in a hit-rate-unfavorable direction over time, so
 switch's jump to 0.619 is attributable to the weight change, not generic
 trace drift carrying it there anyway.
 
+### Finding 16: zero-label-aware decision metrics (feedback item 3, applied to Finding 15) and a within-cluster feature-correlation diagnostic
+
+Two follow-ups to Finding 15, aimed at a specific question: is the
+cluster10/cluster45 byte-benefit AUC failure (Finding 15) a real transfer
+failure, or an artifact of `write_weight=0` rows where `u_true` is exactly
+0 (feedback item 3's zero-label concern) -- a continuous model output
+essentially never lands exactly on 0, so those rows are a mechanical
+mismatch for match_rate regardless of model quality.
+
+**`scripts/evaluate_decisions.py`** now reports nonzero-only match_rate/AUC
+alongside the all-rows numbers:
+
+| | all-rows AUC | nonzero-only AUC |
+|---|---:|---:|
+| cluster3 hits (in-sample) | 0.5573 | 0.6499 |
+| cluster3 bytes (in-sample) | 0.5547 | 0.5432 |
+| cluster45 bytes | 0.3691 | 0.3113 (worse) |
+
+Zero-exclusion **rescues the hits in-sample story** (0.56 -> 0.65 -- the
+earlier "even in-sample AUC is barely above random" claim was partly a
+zero-label artifact) but **does not rescue bytes**: cluster45's
+nonzero-only AUC is worse, not better, than the all-rows number. The
+byte-benefit ranking failure is real, not a zero-label side effect.
+(Caveat: cluster10's nonzero-only match_rate hits ~1.0 for both hits and
+bytes, but AUC there returns `nan` -- not "perfect," but because the model
+predicts "admit" for ~100% of cluster10's objects at `ww=0`, leaving no
+true-negative class in the nonzero subset to rank against. The all-rows
+AUC, 0.432 for bytes, is the meaningful number for cluster10.)
+
+**`scripts/analyze_feature_correlations.py`** (new) computes per-cluster
+Pearson correlation between each of the 9 input features and each target,
+independent of the model -- directly testing whether a learnable
+relationship exists on the target clusters at all, vs. the model having
+learned a cluster3-specific rule that doesn't transfer.
+
+| cluster | corr(object_size, net_byte_hit_benefit) |
+|---|---:|
+| cluster3 (train) | 0.0399 |
+| cluster10 (held-out) | 0.3585 |
+| cluster45 (held-out) | 0.3447 |
+
+**This resolves the open question from the previous discussion in favor
+of "model/training-data problem," not "no signal exists."** The
+size-to-byte-benefit relationship is *stronger* on both held-out clusters
+than on the cluster the model was actually trained on -- cluster3's
+version of this relationship is weak and noisy (r=0.04, barely
+distinguishable from nothing). The model learned that noisy relationship
+and it misfires (anti-correlates, per Finding 15) when applied to clusters
+where the true relationship is cleaner. More/better training data is a
+plausible fix in principle; this is not evidence the task is unlearnable.
+
+**Unresolved tension, flagged rather than papered over**: cluster10's
+frequency features are strongly *negatively* correlated with
+`net_hit_benefit` (r ~ -0.997), while cluster3's are weakly *positively*
+correlated (r ~ +0.10) -- the relationship's sign flips entirely between
+clusters. Yet the model still achieves AUC=0.9706 for hits on cluster10
+(Finding 15). This means "hit-benefit transfers because frequency is a
+universal caching principle" is not a correct explanation, since frequency
+itself inverts direction. Whatever the model is actually keying on to get
+cluster10 right is not fully traced -- an open question, not a resolved
+mechanism.
+
 ## Open questions / next steps
 
 - cluster3's completeness-label off-by-one (Finding 14) is believed
@@ -555,6 +617,10 @@ trace drift carrying it there anyway.
   own training cluster -- repeating it on cluster10/cluster45 would test
   whether switching still works when the predictor is also generalizing,
   not just when it's in-sample. Not yet run.
+- Trace what the model is actually keying on to get cluster10's
+  hit-benefit AUC right (Finding 16) given frequency's sign flips between
+  clusters -- e.g. per-feature ablation or weight inspection. Not started;
+  flagged as an open mechanism, not a resolved one.
 - Pool multiple training clusters for a genuine RQ1/RQ3 generalization
   claim (currently one training cluster only) -- explicitly deferred by
   the user to later in the week, lowest priority among open items.
