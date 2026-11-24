@@ -15,7 +15,7 @@ Feedback received on the Checkpoint 1 progress report.
 | 3 | Check the label distribution; under the Zipf settings most objects are requested less than once per 100 requests, so many `net_hit_benefit`/`net_byte_hit_benefit` labels are probably zero -- this would explain RMSE barely beating the constant-mean baseline. | **Not started on real data.** Expect it to be worse, not better, than synthetic -- see Finding 1 (mean ~2 requests/object cluster-wide). |
 | 4 | Give RQ1 a concrete systems scenario. | Not started (report writing, not pipeline). |
 | 5 | Twitter traces are in-memory (DRAM); write cost matters more for flash caches. Either justify write cost for DRAM or add flash-cache traces (e.g. Meta CacheLib, cacheMon collection). | **Decided:** reframe write cost for DRAM in the next report update. Add Meta CacheLib (flash, same `oracleGeneral` format, no new decoder needed) as a named "future work" item for the following checkpoint. |
-| 6 | Since admission depends on the sign of U, evaluate the predictor on decisions too (admit/reject match rate vs. label, or AUC for "admitting helps"), not just RMSE. | Not started. |
+| 6 | Since admission depends on the sign of U, evaluate the predictor on decisions too (admit/reject match rate vs. label, or AUC for "admitting helps"), not just RMSE. | **Done** -- see Finding 15. Confirms the concern directly: RMSE understated at least one real failure (cluster45 bytes, AUC 0.37, below random). |
 | 7 | The 100-request horizon may be short relative to typical eviction age. Compare against actual eviction age per configuration and try longer horizons. | **Not started**, blocked on finalizing which cluster(s)/window(s) to use first. |
 | 8 | Add dates and owners for remaining milestones. | Not started (report writing). |
 
@@ -418,15 +418,143 @@ standard -o "%P %l"`) -- the `4-00:00:00` requested is a placeholder, and
 if the real limit is shorter, resubmitting the identical sbatch script
 continues correctly without any manual bookkeeping.
 
+### Finding 14: full-window `cluster10`/`cluster45` labels complete; corrected numbers; two cleanup fixes
+
+`cluster10_finish.sbatch` and `cluster45_finish.sbatch` (Finding 13) both
+ran to completion: `cluster10` reached trace_position 499,499 (499,487
+examples), `cluster45` reached the same terminal position (324,879
+examples). Two cleanup items followed:
+
+1. A stale leftover `cluster3_horizon500_stream.csv` (80,000 examples, from
+   a canceled streaming job) was polluting `analyze_real_objectives.py`'s
+   glob with a differently-schema'd file. Deleted on Great Lakes; the
+   script's existing required-column check (Finding -- see the
+   `KeyError: 'net_hit_benefit'` fix) caught it gracefully either way, but
+   removing it keeps the output to exactly the 3 real clusters.
+2. `train_real.py` hardcoded a now-stale "cluster10 PARTIAL 285,004/500,000"
+   string from before the full-window run finished. Replaced with
+   `completeness_label()`, which determines completeness from each CSV's
+   actual max `trace_position` rather than a hardcoded claim.
+
+**Rerunning both after the fixes surfaced a real, previously-invisible
+edge case**: `completeness_label()` reports cluster3 (the training set) as
+"PARTIAL, 499,499/500,000" -- one trace position short of the
+`target_window - horizon - 1` threshold. This is almost certainly because
+cluster3's raw trace has one fewer total record than the nominal 500k
+target (e.g. 499,999 records), not a real gap in label coverage -- cluster3
+was previously and still is effectively complete (matches the "complete"
+call in Finding 5/9's write-up, made before this dynamic check existed).
+Documenting as an off-by-one labeling-threshold artifact, not a data gap;
+not worth special-casing given the deadline, but should be described as
+"effectively complete" rather than literally "partial" in the report.
+
+**Corrected numbers now that both check clusters use their full windows**
+(previously reported from partial runs):
+
+| | previous (partial) | corrected (full window) |
+|---|---:|---:|
+| cluster10 hit/byte-benefit correlation | 1.0000 (small-sample artifact) | 0.8620 |
+| cluster10 hit-benefit transfer (MLP vs. constant RMSE) | -- | 0.4262 vs. 0.6623 (~36% win) |
+| cluster10 byte-benefit transfer (MLP vs. constant RMSE) | -- | 102.62 vs. 13.36 (~7.7x loss) |
+| cluster45 hit-benefit transfer (MLP vs. constant RMSE) | 0.7359 vs. 0.6998 (partial) | 0.7745 vs. 0.7072 (~9.5% loss) |
+| cluster45 byte-benefit transfer (MLP vs. constant RMSE) | 50.7780 vs. 48.2838 (partial) | 46.50 vs. 44.63 (~4.2% loss) |
+
+The qualitative three-pattern story from Finding 12 is unchanged by the
+correction: cluster10 shows a genuine split (hit-benefit transfers,
+byte-benefit fails badly); cluster45 shows mild underperformance on both,
+a distinct third pattern -- not a midpoint between cluster3 and cluster10
+on this downstream outcome, consistent with the non-intermediate result
+already noted for cluster45's end-to-end policy evaluation.
+
+### Finding 15: decision-level match rate/AUC (feedback item 6) and mid-trace objective switching, both run on real data
+
+Two new scripts, both reusing the existing trained model and cluster3-fit
+utility scales (no new training):
+
+**`scripts/evaluate_decisions.py`** grades the model where it actually
+matters -- the sign of U, not its magnitude -- across all 3 clusters x 3
+preferences x 2 write weights. True utility comes straight from each
+row's own counterfactual labels; predicted utility from the model's
+forward pass on the same rows' features.
+
+Headline results at `write_weight=0` (the more honest read of the model
+itself -- see caveat below):
+
+| cluster | preference | match_rate | AUC |
+|---|---|---:|---:|
+| cluster3 (train) | hits | 0.2921 | 0.5573 |
+| cluster3 (train) | bytes | 0.2711 | 0.5547 |
+| cluster10 | bytes | 0.5000 | 0.4320 |
+| cluster10 | balanced | 0.5000 | 0.9993 |
+| cluster45 | bytes | 0.2735 | **0.3691** |
+| cluster45 | hits | 0.2836 | 0.6177 |
+
+Three distinct findings here, not one:
+
+1. **Directly confirms the professor's concern behind item 6.** RMSE made
+   cluster45's byte-benefit transfer look only mildly bad (~4% worse than
+   constant-mean, Finding 14). AUC = 0.3691 -- *below* random -- shows the
+   ranking is actively backwards. RMSE was masking a real decision-level
+   failure that this metric exposes. Same pattern on cluster10 bytes
+   (AUC 0.4320).
+2. **A separate, new problem: threshold miscalibration independent of
+   ranking quality.** On cluster10 at `ww=0`, the model predicts "admit"
+   for the "bytes" and "balanced" preferences on up to 100% of objects
+   (`pred_admit_pct`), vs. a true admit rate of 50% -- yet AUC for
+   "balanced" is 0.9993, near-perfect ranking. The model can rank objects
+   correctly while still getting the sign wrong for nearly everyone,
+   because the zero-threshold calibrated on cluster3 doesn't transfer.
+   Match rate and AUC are catching two different failure modes.
+3. **Even in-sample (cluster3, the training cluster), AUC at `ww=0` is
+   only ~0.55-0.56** -- barely above random. Connects directly to the
+   already-known zero-label-rate problem (feedback item 3, Finding 8):
+   with roughly half of labels exactly zero, there's no clean sign to
+   rank against for a large fraction of objects, capping how good any
+   decision-level metric can get regardless of model quality.
+
+**Methodological caveat, stated explicitly rather than left implicit:**
+at `write_weight=1.0`, match rate often improves sharply (e.g. cluster3
+bytes: 0.27 -> 0.98). Part of this is real, but part is mechanical: the
+write-cost term `-write_weight * size / scale` is identical in both true
+and predicted utility (size is a known feature, not a prediction), so when
+it dominates, both formulas trivially agree on "reject the large stuff"
+regardless of whether the learned hit/byte prediction is any good. The
+`ww=0` numbers above are the more honest test of the predictor itself;
+`ww=1` results should be reported with this caveat attached, not as
+unqualified evidence of strong decision performance.
+
+**`scripts/evaluate_objective_switch.py`** tests RQ1's actual claim
+directly for the first time: one frozen model, one continuous replay
+(cluster3, 15,000 requests), decision-layer weights starting at
+hits-only and flipped to bytes-only at request 7,500 on the *same*
+policy instance and *same* cache -- no reload, no retraining.
+
+| run | half | hit_rate | byte_hit_rate | write_ratio |
+|---|---|---:|---:|---:|
+| hits_only | 2nd | 0.3177 | 0.2565 | 0.0000 |
+| bytes_only | 2nd | 0.6191 | 0.5657 | 0.2425 |
+| **switch** | **2nd** | **0.6188** | **0.5614** | **0.2402** |
+
+The switch run's second half lands almost exactly on bytes_only's second
+half, not hits_only's -- a clean positive result. Notably, hits_only's own
+second half is *worse* than its first half (0.4641 -> 0.3177), i.e. the
+trace itself drifts in a hit-rate-unfavorable direction over time, so
+switch's jump to 0.619 is attributable to the weight change, not generic
+trace drift carrying it there anyway.
+
 ## Open questions / next steps
 
-- Confirm `cluster3`'s streaming run actually completes; record final
-  example count and total time.
-- Once walltime is reached (or the run completes) for `cluster10`, record
-  how many requests/examples were actually covered before stating results
-  based on it -- do not imply full-window coverage if it was cut short.
+- cluster3's completeness-label off-by-one (Finding 14) is believed
+  harmless but unconfirmed -- would need the raw trace's total record
+  count (not stored in the label CSV) to fully verify. Low priority given
+  the ~1-request scale.
 - Run the label-sparsity diagnostic (feedback item 3) on real labels before
-  trusting any RMSE/correlation numbers from them.
-- Add decision-level evaluation (match rate / AUC, feedback item 6) --
-  independent of which data source, can be added to `evaluate_policies.py`
-  whenever convenient.
+  trusting any RMSE/correlation numbers from them -- Finding 15's in-sample
+  AUC result (~0.55 on cluster3) is itself evidence this still needs doing.
+- The objective-switch experiment (Finding 15) used cluster3, the model's
+  own training cluster -- repeating it on cluster10/cluster45 would test
+  whether switching still works when the predictor is also generalizing,
+  not just when it's in-sample. Not yet run.
+- Pool multiple training clusters for a genuine RQ1/RQ3 generalization
+  claim (currently one training cluster only) -- explicitly deferred by
+  the user to later in the week, lowest priority among open items.
