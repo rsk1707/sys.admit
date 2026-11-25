@@ -18,7 +18,10 @@ class FrequencyThreshold:
         return self.counts[request.key] >= self.threshold
 
     def clone(self):
-        return copy.deepcopy(self)
+        new = FrequencyThreshold.__new__(FrequencyThreshold)
+        new.threshold = self.threshold
+        new.counts = self.counts.copy()  # shallow copy: int values are immutable
+        return new
 
     def observe(self, request: Request) -> None:
         self.counts[request.key] += 1
@@ -148,7 +151,11 @@ class LRUCache:
         self.used_bytes = 0
 
     def clone(self) -> LRUCache:
-        return copy.deepcopy(self)
+        new = LRUCache.__new__(LRUCache)
+        new.capacity = self.capacity
+        new.items = OrderedDict(self.items)  # shallow copy: str keys, int values both immutable
+        new.used_bytes = self.used_bytes
+        return new
 
     def contains(self, key: str) -> bool:
         return key in self.items
