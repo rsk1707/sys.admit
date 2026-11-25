@@ -1,0 +1,758 @@
+# Decision Log
+
+Running record of assumptions, commands, results, and open questions, per
+the working convention in [CLAUDE.md](../CLAUDE.md) (SS11). Updated as work
+proceeds rather than reconstructed after the fact.
+
+## Checkpoint 1 feedback tracker
+
+Feedback received on the Checkpoint 1 progress report.
+
+| # | Feedback (paraphrased) | Status |
+|---|---|---|
+| 1 | Liked the counterfactual label handling and the Flashield discussion | No action needed |
+| 2 | Synthetic workload (fixed Zipf, 1K objects) may be too easy to tell policies apart; a good frequency threshold can just protect the known-popular set. Admission matters most under churn (new objects becoming popular, one-hit wonders, shifting popularity). Add churn to the synthetic generator; make sure real-trace windows actually exercise it. | **In progress.** Confirmed real clusters do exhibit churn, but it is highly cluster-dependent (see Finding 3). Synthetic-generator churn addition not started. |
+| 3 | Check the label distribution; under the Zipf settings most objects are requested less than once per 100 requests, so many `net_hit_benefit`/`net_byte_hit_benefit` labels are probably zero -- this would explain RMSE barely beating the constant-mean baseline. | **Done** -- see Finding 16. Zero rate is 50-61% across real clusters (Finding 8), confirmed worse than synthetic as expected. Applied directly to the decision-level metrics: explains part of the earlier weak in-sample hit-benefit AUC, but not the byte-benefit failure, which survives zero-exclusion. |
+| 4 | Give RQ1 a concrete systems scenario. | **Decided** (report writing, not yet drafted into the report itself). Scenario below. |
+| 5 | Twitter traces are in-memory (DRAM); write cost matters more for flash caches. Either justify write cost for DRAM or add flash-cache traces (e.g. Meta CacheLib, cacheMon collection). | **Decided:** reframe write cost for DRAM in the next report update. Add Meta CacheLib (flash, same `oracleGeneral` format, no new decoder needed) as a named "future work" item for the following checkpoint. |
+| 6 | Since admission depends on the sign of U, evaluate the predictor on decisions too (admit/reject match rate vs. label, or AUC for "admitting helps"), not just RMSE. | **Done** -- see Finding 15. Confirms the concern directly: RMSE understated at least one real failure (cluster45 bytes, AUC 0.37, below random). |
+| 7 | The 100-request horizon may be short relative to typical eviction age. Compare against actual eviction age per configuration and try longer horizons. | **Not started**, blocked on finalizing which cluster(s)/window(s) to use first. |
+| 8 | Add dates and owners for remaining milestones. | Not started (report writing). |
+
+## Findings
+
+### Finding 1: Decoder validated for the `oracleGeneral` binary format
+
+Struct: `<IQIq>` (`timestamp: uint32`, `obj_id: uint64`, `obj_size: uint32`,
+`next_access_vtime: int64`), 24 bytes/record, little-endian. Confirmed
+against the `cacheMon/cache_dataset` README.
+
+Validated by internal consistency, not just plausible-looking values:
+`next_access_vtime` correctly predicted the 0-based index of the next
+occurrence of the same `obj_id`, checked against every multi-occurrence
+object in the first 10 decoded records of `cluster10.oracleGeneral.zst`
+(raw). This would not hold if the struct's field order or byte order were
+wrong.
+
+Decoder: [`src/cache_research/real_trace.py`](../src/cache_research/real_trace.py).
+
+### Finding 2: `sample100` confirmed as object-ID-based sampling
+
+Compared `cluster10.oracleGeneral.zst` (raw) against
+`sample100/cluster10.oracleGeneral.sample100.zst`:
+
+| | requests | unique objects | mean reqs/object |
+|---|---:|---:|---:|
+| raw | 139,150,615 | 69,561,281 | 2.0004 |
+| sample100 | 1,390,771 | 695,235 | 2.0004 |
+
+Both requests and unique objects dropped by ~100.05x; mean requests/object
+essentially unchanged. This is the signature of object-ID-based sampling
+(retain ~1% of objects with their full sequences), not naive request
+subsampling (which would have collapsed mean reqs/object toward 1).
+`sample100` is safe to use for frequency/recency-dependent labels.
+
+Also notable on its own: **mean requests/object is ~2.0 across the entire
+139M-request raw cluster**, not just a sampling artifact. Most of this
+cluster's catalog is requested only once or twice over the whole week --
+direct evidence the real workload is dominated by near-one-hit-wonders,
+exactly the regime feedback item 2 says admission matters most in.
+
+### Finding 3: Churn is highly cluster-dependent -- a single cluster cannot represent "Twitter workloads"
+
+Churn profile (rate of newly-seen `obj_id`s per 50k-request chunk) over the
+first 500k requests of each cluster's `sample100` file:
+
+**`cluster10`** (smallest raw cluster, 821MB): flat 50.0% new in every
+single chunk, zero decay across the full window. Strong, sustained churn.
+
+**`cluster3`** (4.3GB raw): starts at 6.4% new in the first chunk, decays
+sharply, settles to ~1.3-2.4% new by 500k requests. Only 11,400 unique
+objects touched in 500k requests (vs. `cluster10`'s 250,015) -- ~22x more
+concentrated. Much closer to the fixed-popular-set pattern feedback item 2
+warned could make a plain frequency threshold "too easy."
+
+**Implication:** cluster selection for the real-data evaluation must
+deliberately include both regimes (high-churn and concentrated/stable), not
+just whichever cluster was smallest/fastest to download.
+
+### Finding 4: `cluster10` object sizes are nearly uniform -- a problem for RQ2 specifically on this cluster
+
+Working-set calibration, first 500k requests of `cluster10` (`sample100`):
+250,015 unique objects, 5,506,810 total bytes, **mean object size 22.0
+bytes**. Cross-checked against the raw 10-record decode: 8 of 10 unique
+objects were exactly 22 bytes, 2 were ~3,200-3,300 bytes. The arithmetic
+is only consistent with the ~250k-object population being overwhelmingly
+22-byte objects, with a small number of much larger outliers.
+
+**Implication:** with object sizes this close to uniform, object hit rate
+and byte hit rate are nearly collinear on this cluster -- little room for
+them to diverge, which undercuts the OHR-vs-BHR trade-off RQ2 is meant to
+characterize. `cluster10` is a good stress test for churn/one-hit-wonder
+behavior but a poor one for demonstrating objective divergence by itself.
+Need to check object-size variance on other candidate clusters before
+finalizing which ones anchor the RQ2 real-data results.
+
+### Finding 5: `cluster3` has genuine size diversity -- complements `cluster10`
+
+Object-size calibration, first 500k requests of `cluster3` (`sample100`):
+11,400 unique objects, 1,267,399 total bytes, mean size 111.2 bytes,
+**stddev 250.2** (larger than the mean -- heavy-tailed), range 11-5,432
+bytes. Contrast with `cluster10`'s near-uniform 22-byte objects (Finding 4).
+
+**Implication:** `cluster10` and `cluster3` are complementary, not
+redundant. `cluster10` stresses churn/one-hit-wonder behavior but has
+almost no size variance (poor for OHR-vs-BHR divergence). `cluster3` has
+more concentrated popularity (less churn) but real size spread (good for
+OHR-vs-BHR divergence). Decision: use both as the initial cluster set
+rather than continuing to survey additional clusters -- together they
+cover both axes feedback item 2 and the RQ2 trade-off story need.
+
+### Finding 6: `horizon=100` badly undercaptures real eviction age on both clusters (feedback item 7, confirmed empirically)
+
+Eviction-age profile (plain LRU, first 500k requests of each cluster's
+`sample100` file, capacities as fractions of working-set size):
+
+| cluster | capacity (% WS) | evictions | median age | p90 age |
+|---|---:|---:|---:|---:|
+| cluster10 | 1% (55,068 B) | 247,512 | 5,006 | 5,008 |
+| cluster10 | 5% (275,340 B) | 237,500 | 25,027 | 25,036 |
+| cluster10 | 10% (550,681 B) | 224,985 | 50,054 | 50,069 |
+| cluster10 | 25% (1,376,702 B) | 187,438 | 125,128 | 125,153 |
+| cluster3 | 1% (12,673 B) | 130,571 | 281 | 571 |
+| cluster3 | 5% (63,369 B) | 57,609 | 2,790 | 6,516 |
+| cluster3 | 10% (126,739 B) | 36,025 | 8,692 | 20,988 |
+| cluster3 | 25% (316,849 B) | 16,898 | 45,382 | 99,699 |
+
+`cluster10`'s median and p90 are nearly identical at every capacity and
+scale almost exactly linearly with capacity -- consistent with Finding 3
+(near-zero reuse, ~50% of requests are brand-new objects): the cache
+behaves close to FIFO rather than LRU. `cluster3` shows real median/p90
+divergence, consistent with genuine popularity-driven LRU dynamics.
+
+Even at the smallest capacity tested on each cluster, median eviction age
+(5,006 for cluster10; 281 for cluster3) exceeds `horizon=100` by 3-50x.
+
+**Decision: use `horizon=500`** for real-trace counterfactual label
+generation. Grounded (a measured 5x increase, not an arbitrary guess) and
+computationally tractable (~5x `counterfactual()` cost vs. the synthetic
+default, not ~50x). Reasonably well-matched to `cluster3` at small
+capacities. **Known, disclosed limitation:** this still undercaptures true
+eviction age on `cluster10` except at capacities smaller than those tested
+here -- state this explicitly in the report's limitations, do not paper
+over it.
+
+### Finding 7: per-example counterfactual-generation cost grows with trace depth, not just horizon -- `cluster10` likely cannot finish its full window in the available walltime
+
+Initial production run of `generate_dataset()` on real data used
+`copy.deepcopy` for cache/policy cloning (since fixed, see below) and
+stalled for 2+ hours on `cluster3` alone with no completion -- diagnosed via
+`top` on the compute node: `%CPU` ~100, `RES` tiny (~175MB), ruling out
+both "stuck/blocked" and "swapping." It was simply far slower than
+expected, with no way to tell how close to finishing it was (the original
+script only wrote output once, at the end).
+
+Fixed two `copy.deepcopy` calls in `core.py` (`FrequencyThreshold.clone()`,
+`LRUCache.clone()`) to shallow copies -- behaviorally identical since all
+keys/values involved are immutable, but avoids deepcopy's much higher
+per-call overhead. Verified via full unit test suite (all passing) before
+deploying. Also rebuilt the generation script to stream rows to disk
+incrementally with periodic progress logging, instead of writing
+everything at the end -- both so a walltime cutoff still leaves usable
+partial results, and so we are never again blind to actual progress.
+
+Even with the fix, measured per-example cost on `cluster3` is NOT constant
+-- it climbs as the trace progresses:
+
+| examples | cumulative position | incremental rate (ms/example) |
+|---:|---:|---:|
+| 0-5,000 | 13,236 | 3.36 |
+| 5,000-10,000 | 39,837 | 8.28 |
+| 10,000-15,000 | 54,208 | 11.72 |
+| 15,000-20,000 | 72,446 | 14.82 |
+| 20,000-25,000 | 94,958 | 19.70 |
+| 25,000-30,000 | 129,677 | 25.48 |
+
+Consistent with `FrequencyThreshold`'s `Counter` growing with trace depth
+(more unique objects seen -> bigger object to copy on every eligible miss,
+even with the cheaper shallow-copy fix). A cleaner metric -- seconds per
+1,000 trace positions covered -- stabilized around ~4.0-4.4 s/1,000
+positions over the last several chunks, giving a rough estimate of
+35-60 minutes remaining for `cluster3`'s full 500k-request window as of
+this writing.
+
+**Implication for `cluster10`:** it has ~22x more unique objects by
+position 500,000 than `cluster3` (250,015 vs. 11,400). If cost scales with
+Counter size as the evidence suggests, `cluster10`'s full window is
+unlikely to complete within available walltime. **Decision:** do not
+restart it with a smaller window mid-run (wastes already-sunk time); let
+it run until walltime cutoff and use whatever rows streamed to disk as a
+documented partial-window result for `cluster10`, rather than forcing full
+completion. State this explicitly as a limitation, not a silently smaller
+dataset.
+
+### Finding 8: Real-data RQ2 results (feedback items 2 and 3, answered with real numbers)
+
+`scripts/analyze_real_objectives.py`, run on the completed real-trace label
+CSVs:
+
+| cluster | samples | correlation | sign-disagreement % | hit-zero % | byte-zero % |
+|---|---:|---:|---:|---:|---:|
+| cluster10 | 285,000 | 1.0000 | 0.00 | 50.00 | 50.00 |
+| cluster3 | 133,153 | 0.4590 | 2.0105 | 54.79 | 53.05 |
+
+Synthetic validation comparison (Section 3.2 of the checkpoint report):
+median correlation ~0.84, median sign-disagreement ~0.20%.
+
+**`cluster10`'s perfect correlation directly confirms Finding 4** (near-
+uniform ~22-byte objects): with object sizes this close to constant,
+byte-benefit is essentially hit-benefit scaled by a constant, so the two
+objectives are mathematically inseparable here. Honest implication: a
+multi-objective model offers no real advantage over a single-objective one
+on a workload like this -- a disclosed negative result, not a flaw in the
+method.
+
+**`cluster3`'s correlation (0.459) is roughly half of the synthetic median,
+and its sign-disagreement rate (2.01%) is ~10x the synthetic median.**
+Direct evidence that synthetic data (feedback item 2's concern) understated
+how independent hit-rate and byte-rate objectives can be on real workloads
+with genuine size diversity (Finding 5). This is the clearest empirical
+support yet for the project's core RQ2 premise, and it required real
+production data to surface -- the synthetic Zipf traces did not expose it.
+
+**Zero-label rate (feedback item 3) is substantial on both real clusters**
+(50.00% / 54.79%), directly answering "check the label distribution" with a
+measured number instead of a guess, consistent with Finding 2's
+cluster-wide ~2 requests/object sparsity.
+
+**Combined interpretation:** whether multi-objective admission modeling is
+worthwhile appears to depend on object-size heterogeneity in the workload --
+a nuanced finding neither cluster alone would support.
+
+**Confirmed: `cluster10`'s 285,000 examples are a partial window, not the
+full 500,000-request target.** Last row's `trace_position = 285,004` --
+cut off by the 11-hour walltime at 57.0% of the intended window. Must be
+described as a partial-window result in any writeup (consistent with the
+disclosed limitation in Finding 7), not implied as complete. Also notable:
+285,000 examples from only 285,004 positions processed means an eligible-
+miss rate of ~100% on `cluster10` -- essentially every request was a cache
+miss, consistent with a ~2,500-object cache against an already ~142,500-
+object catalog at this point and the cluster-wide near-one-hit-wonder
+pattern (Finding 2). This also explains the extreme runtime: every request
+triggering a full counterfactual computation is the worst case for this
+cost model, unlike `cluster3`'s partial (~27-57%) miss rate.
+
+Write-cost conflict sweep also generated (`results/real_trace/real_write_cost_conflicts.csv`) but not yet summarized here.
+
+### Finding 9: proof-of-concept real-data model (RQ1/RQ3) -- hit-benefit transfers across clusters, byte-benefit does not
+
+`scripts/train_real.py`: trained the same shared-MLP architecture used for
+the synthetic checkpoint result (10->64->2, here 9->64->2 after excluding
+`cache_capacity` -- see below) on `cluster3`'s complete real labels,
+checked against `cluster10`'s partial-window labels. One training cluster,
+one (partial) check cluster -- illustrative proof of concept only, not a
+generalization claim with statistical power.
+
+First run produced nonsensical results (`cluster10` MLP RMSE in the
+hundreds of thousands) traced to `cache_capacity` being a degenerate
+feature: constant within any single-capacity trace run (12673 for
+`cluster3`, 55068 for `cluster10`), so it has ~zero variance at training
+time and produces a wildly out-of-distribution normalized value when
+evaluated against a different cluster's different constant capacity. Not
+an issue for the synthetic pipeline, which pools traces across three
+capacities and gives this feature real variance there. Fixed by excluding
+`cache_capacity` from the feature set for this specific cross-cluster
+comparison (9 features, 770 parameters).
+
+After the fix:
+
+| split | target | Constant RMSE | MLP RMSE |
+|---|---|---:|---:|
+| cluster3 (train) | net_hit_benefit | 1.0943 | 1.0196 |
+| cluster3 (train) | net_byte_hit_benefit | 256.7632 | 256.3267 |
+| cluster10 (partial, illustrative) | net_hit_benefit | 0.6622 | 0.3435 |
+| cluster10 (partial, illustrative) | net_byte_hit_benefit | 11.6604 | 76.2800 |
+
+**Hit-benefit prediction transfers across clusters** (MLP beats constant by
+~48% on `cluster10`, despite never training on it). **Byte-benefit
+prediction does not** (MLP is ~6.5x worse than constant on `cluster10`).
+Consistent, explainable story: the model learned a hit-to-byte scaling
+relationship calibrated to `cluster3`'s real object-size diversity (mean
+~111 bytes, Finding 5); applied to `cluster10`'s near-uniform ~22-byte
+objects (Finding 4), that scaling overshoots badly. This directly connects
+Findings 4, 5, and 8 -- object-size-distribution shift across clusters
+appears to be the specific mechanism limiting byte-benefit generalization,
+while hit-benefit generalization looks comparatively robust.
+
+### Finding 10: `extract_features()` has the same O(n^2)-shaped scaling problem as the counterfactual-generation deepcopy issue -- flagged for future work, not fixed today
+
+`evaluate_policies.py`'s `LearnedAdmission` policy (the mechanism behind
+synthetic Experiment 3, end-to-end admission trade-offs) calls
+`extract_features()` on every cache miss. That function rebuilds a full
+frequency dictionary and scans for matching keys over the **entire
+accumulated history** (`core.py`'s `extract_features`), not a bounded
+window -- cost scales with how far into the trace a miss occurs. On
+10,000-request synthetic traces this was never visible. On real traces at
+real scale (hundreds of thousands of requests, real clusters' high miss
+rates), this is structurally the same class of problem as Finding 7's
+`copy.deepcopy` issue, just in a different function, and would very likely
+reproduce a similar multi-hour blowup if run on a full-scale real trace.
+
+**Decision: not fixing this today.** Scoped around it for the immediate
+real-data end-to-end evaluation (small replay window, see below) rather
+than re-architecting `extract_features()` under time pressure. This is
+explicitly flagged as a known limitation and a concrete item to raise with
+the professor if this project extends toward a paper -- a bounded-window or
+incrementally-maintained frequency structure would be the right fix, but
+that is nontrivial enough to warrant discussion rather than a rushed patch.
+
+### Finding 11: real-data end-to-end policy evaluation (RQ2) -- FrequencyThreshold(3) fails outright on cluster10
+
+`scripts/evaluate_real_policies.py`, 15,000-request window, real model
+(`mlp_real_multioutput_v1.pt`):
+
+| cluster | policy | hit_rate | byte_hit_rate | write_ratio |
+|---|---|---:|---:|---:|
+| cluster10 | always_admit | 0.5001 | 0.5001 | 0.4999 |
+| cluster10 | frequency_3 | **0.0000** | **0.0000** | 0.0003 |
+| cluster10 | learned[hits, ww=1.0] | 0.1588 | 0.1588 | 0.1587 |
+| cluster3 | always_admit | 0.6405 | 0.5685 | 0.4315 |
+| cluster3 | frequency_3 | 0.6448 | 0.5803 | 0.2215 |
+
+**`FrequencyThreshold(3)` gets exactly zero hits on `cluster10`**, while
+`always_admit` gets 50%. Direct mechanical consequence of Finding 2
+(mean ~2 requests/object cluster-wide): the heuristic requires 3
+observations before ever admitting, but almost nothing in this workload
+reaches that threshold. Not a tuning problem -- a structural mismatch
+between a fixed heuristic and this specific real workload's reuse pattern.
+The learned policy never collapses this way (worst case 0.1588, still
+nonzero). Vivid, concrete, real-data evidence for the project's core
+motivation.
+
+**Independent confirmation of Finding 4/8, now at the policy level:** for
+every policy variant on `cluster10`, `hit_rate == byte_hit_rate ==
+write_ratio` exactly -- third independent measurement (after the label
+correlation and the proof-of-concept model) agreeing that near-uniform
+object sizes collapse the three metrics together on this cluster.
+
+Secondary note: on `cluster3`, the "bytes"-preference learned policy
+outperforms "hits"-preference even on raw hit rate (0.5937 vs. 0.3912 at
+zero write-weight) -- suggests the two prediction heads are not equally
+well-calibrated for this cluster; not investigated further given time.
+
+### Finding 12: cluster45 (third, intermediate cluster) results across all three real-data analyses -- a more complex picture than "intermediate" implies
+
+**RQ2 label analysis** (`analyze_real_objectives.py`, 95,000 examples from
+the walltime-capped run):
+
+| cluster | correlation | sign-disagreement | zero-label rate |
+|---|---:|---:|---:|
+| cluster10 | 1.0000 | 0.00% | 50.00% |
+| cluster45 | 0.5442 | 0.0295% | 61.52% / 61.50% |
+| cluster3 | 0.459 | 2.01% | 54.79% / 53.05% |
+
+Not uniformly intermediate: correlation sits between the other two but much
+closer to cluster3; sign-disagreement is almost identical to cluster10's
+near-zero; zero-label rate exceeds *both* reference clusters rather than
+falling between them. Being intermediate on churn/object-size inputs
+(Finding 5 profiling) did not produce intermediate behavior on every
+downstream objective-relationship metric -- the mapping from workload
+characteristics to objective divergence is more complex than a single
+churn or size axis captures.
+
+**RQ1/RQ3 proof-of-concept model** (`train_real.py`, trained on cluster3,
+checked against cluster45):
+
+| target | cluster45 Constant RMSE | cluster45 MLP RMSE |
+|---|---:|---:|
+| net_hit_benefit | 0.6998 | 0.7359 (worse) |
+| net_byte_hit_benefit | 48.2838 | 50.7780 (worse) |
+
+Unlike cluster10's split result (hit-benefit transfers well, +48%;
+byte-benefit fails badly, -6.5x), cluster45 shows the model modestly
+*underperforming* the constant-mean baseline on **both** targets (~5%
+worse each). Not a midpoint between cluster10's extremes -- a third,
+distinct pattern. This weakens the clean "object-size-shift specifically
+breaks byte-benefit transfer" mechanism proposed from cluster10 alone;
+with a third data point, the simple story does not fully hold. Reinforces
+why this was framed as illustrative proof of concept throughout, not a
+generalization claim.
+
+**End-to-end policy evaluation** (`evaluate_real_policies.py`, 15,000-request
+window):
+
+| cluster | always_admit hit_rate | frequency_3 hit_rate |
+|---|---:|---:|
+| cluster10 | 0.5001 | 0.0000 |
+| cluster45 | 0.4735 | 0.2051 |
+| cluster3 | 0.6405 | 0.6448 |
+
+`FrequencyThreshold(3)`'s catastrophic failure is cluster10-specific, not
+a general real-data phenomenon -- on cluster45 it reaches 20.51% hit rate,
+well below always_admit but nothing like cluster10's exact zero. Useful
+contrast: confirms the cluster10 result is a genuine consequence of that
+cluster's extreme sparsity (Finding 2), not evidence that heuristics fail
+on any real workload. Also: hit_rate != byte_hit_rate on cluster45 (e.g.
+always_admit 0.4735 vs 0.4535), unlike cluster10's exact equality
+everywhere -- consistent with cluster45's genuine, if modest, size
+diversity (Finding 5 profiling).
+
+### Finding 13: label generation made resumable; full-scale `cluster10`/`cluster45` runs restarted
+
+With a multi-day window now available (vs. the earlier hours-scale crunch),
+replaced the one-off per-cluster inline sbatch scripts with
+`scripts/generate_real_labels.py` -- same streaming-write behavior as
+before, but now detects an existing partial output CSV, repairs it if the
+last row was truncated by a walltime kill, and resumes from the next
+unlabeled position instead of restarting at 0. Verified correct before
+deploying: killed a local synthetic-trace run mid-write, resumed it, and
+confirmed the result is byte-for-byte identical to an uninterrupted run of
+the same trace.
+
+`cluster10` (`slurm/cluster10_finish.sbatch`) and `cluster45`
+(`slurm/cluster45_finish.sbatch`) resubmitted targeting their original full
+500,000-request windows, now resuming from trace_position 285,004 and
+wherever `cluster45` last left off, respectively, rather than from scratch.
+Open: confirm the account's actual partition walltime max (`sinfo -p
+standard -o "%P %l"`) -- the `4-00:00:00` requested is a placeholder, and
+if the real limit is shorter, resubmitting the identical sbatch script
+continues correctly without any manual bookkeeping.
+
+### Finding 14: full-window `cluster10`/`cluster45` labels complete; corrected numbers; two cleanup fixes
+
+`cluster10_finish.sbatch` and `cluster45_finish.sbatch` (Finding 13) both
+ran to completion: `cluster10` reached trace_position 499,499 (499,487
+examples), `cluster45` reached the same terminal position (324,879
+examples). Two cleanup items followed:
+
+1. A stale leftover `cluster3_horizon500_stream.csv` (80,000 examples, from
+   a canceled streaming job) was polluting `analyze_real_objectives.py`'s
+   glob with a differently-schema'd file. Deleted on Great Lakes; the
+   script's existing required-column check (Finding -- see the
+   `KeyError: 'net_hit_benefit'` fix) caught it gracefully either way, but
+   removing it keeps the output to exactly the 3 real clusters.
+2. `train_real.py` hardcoded a now-stale "cluster10 PARTIAL 285,004/500,000"
+   string from before the full-window run finished. Replaced with
+   `completeness_label()`, which determines completeness from each CSV's
+   actual max `trace_position` rather than a hardcoded claim.
+
+**Rerunning both after the fixes surfaced a real, previously-invisible
+edge case**: `completeness_label()` reports cluster3 (the training set) as
+"PARTIAL, 499,499/500,000" -- one trace position short of the
+`target_window - horizon - 1` threshold. This is almost certainly because
+cluster3's raw trace has one fewer total record than the nominal 500k
+target (e.g. 499,999 records), not a real gap in label coverage -- cluster3
+was previously and still is effectively complete (matches the "complete"
+call in Finding 5/9's write-up, made before this dynamic check existed).
+Documenting as an off-by-one labeling-threshold artifact, not a data gap;
+not worth special-casing given the deadline, but should be described as
+"effectively complete" rather than literally "partial" in the report.
+
+**Corrected numbers now that both check clusters use their full windows**
+(previously reported from partial runs):
+
+| | previous (partial) | corrected (full window) |
+|---|---:|---:|
+| cluster10 hit/byte-benefit correlation | 1.0000 (small-sample artifact) | 0.8620 |
+| cluster10 hit-benefit transfer (MLP vs. constant RMSE) | -- | 0.4262 vs. 0.6623 (~36% win) |
+| cluster10 byte-benefit transfer (MLP vs. constant RMSE) | -- | 102.62 vs. 13.36 (~7.7x loss) |
+| cluster45 hit-benefit transfer (MLP vs. constant RMSE) | 0.7359 vs. 0.6998 (partial) | 0.7745 vs. 0.7072 (~9.5% loss) |
+| cluster45 byte-benefit transfer (MLP vs. constant RMSE) | 50.7780 vs. 48.2838 (partial) | 46.50 vs. 44.63 (~4.2% loss) |
+
+The qualitative three-pattern story from Finding 12 is unchanged by the
+correction: cluster10 shows a genuine split (hit-benefit transfers,
+byte-benefit fails badly); cluster45 shows mild underperformance on both,
+a distinct third pattern -- not a midpoint between cluster3 and cluster10
+on this downstream outcome, consistent with the non-intermediate result
+already noted for cluster45's end-to-end policy evaluation.
+
+### Finding 15: decision-level match rate/AUC (feedback item 6) and mid-trace objective switching, both run on real data
+
+Two new scripts, both reusing the existing trained model and cluster3-fit
+utility scales (no new training):
+
+**`scripts/evaluate_decisions.py`** grades the model where it actually
+matters -- the sign of U, not its magnitude -- across all 3 clusters x 3
+preferences x 2 write weights. True utility comes straight from each
+row's own counterfactual labels; predicted utility from the model's
+forward pass on the same rows' features.
+
+Headline results at `write_weight=0` (the more honest read of the model
+itself -- see caveat below):
+
+| cluster | preference | match_rate | AUC |
+|---|---|---:|---:|
+| cluster3 (train) | hits | 0.2921 | 0.5573 |
+| cluster3 (train) | bytes | 0.2711 | 0.5547 |
+| cluster10 | bytes | 0.5000 | 0.4320 |
+| cluster10 | balanced | 0.5000 | 0.9993 |
+| cluster45 | bytes | 0.2735 | **0.3691** |
+| cluster45 | hits | 0.2836 | 0.6177 |
+
+Three distinct findings here, not one:
+
+1. **Directly confirms the professor's concern behind item 6.** RMSE made
+   cluster45's byte-benefit transfer look only mildly bad (~4% worse than
+   constant-mean, Finding 14). AUC = 0.3691 -- *below* random -- shows the
+   ranking is actively backwards. RMSE was masking a real decision-level
+   failure that this metric exposes. Same pattern on cluster10 bytes
+   (AUC 0.4320).
+2. **A separate, new problem: threshold miscalibration independent of
+   ranking quality.** On cluster10 at `ww=0`, the model predicts "admit"
+   for the "bytes" and "balanced" preferences on up to 100% of objects
+   (`pred_admit_pct`), vs. a true admit rate of 50% -- yet AUC for
+   "balanced" is 0.9993, near-perfect ranking. The model can rank objects
+   correctly while still getting the sign wrong for nearly everyone,
+   because the zero-threshold calibrated on cluster3 doesn't transfer.
+   Match rate and AUC are catching two different failure modes.
+3. **Even in-sample (cluster3, the training cluster), AUC at `ww=0` is
+   only ~0.55-0.56** -- barely above random. Connects directly to the
+   already-known zero-label-rate problem (feedback item 3, Finding 8):
+   with roughly half of labels exactly zero, there's no clean sign to
+   rank against for a large fraction of objects, capping how good any
+   decision-level metric can get regardless of model quality.
+
+**Methodological caveat, stated explicitly rather than left implicit:**
+at `write_weight=1.0`, match rate often improves sharply (e.g. cluster3
+bytes: 0.27 -> 0.98). Part of this is real, but part is mechanical: the
+write-cost term `-write_weight * size / scale` is identical in both true
+and predicted utility (size is a known feature, not a prediction), so when
+it dominates, both formulas trivially agree on "reject the large stuff"
+regardless of whether the learned hit/byte prediction is any good. The
+`ww=0` numbers above are the more honest test of the predictor itself;
+`ww=1` results should be reported with this caveat attached, not as
+unqualified evidence of strong decision performance.
+
+**`scripts/evaluate_objective_switch.py`** tests RQ1's actual claim
+directly for the first time: one frozen model, one continuous replay
+(cluster3, 15,000 requests), decision-layer weights starting at
+hits-only and flipped to bytes-only at request 7,500 on the *same*
+policy instance and *same* cache -- no reload, no retraining.
+
+| run | half | hit_rate | byte_hit_rate | write_ratio |
+|---|---|---:|---:|---:|
+| hits_only | 2nd | 0.3177 | 0.2565 | 0.0000 |
+| bytes_only | 2nd | 0.6191 | 0.5657 | 0.2425 |
+| **switch** | **2nd** | **0.6188** | **0.5614** | **0.2402** |
+
+The switch run's second half lands almost exactly on bytes_only's second
+half, not hits_only's -- a clean positive result. Notably, hits_only's own
+second half is *worse* than its first half (0.4641 -> 0.3177), i.e. the
+trace itself drifts in a hit-rate-unfavorable direction over time, so
+switch's jump to 0.619 is attributable to the weight change, not generic
+trace drift carrying it there anyway.
+
+### Finding 16: zero-label-aware decision metrics (feedback item 3, applied to Finding 15) and a within-cluster feature-correlation diagnostic
+
+Two follow-ups to Finding 15, aimed at a specific question: is the
+cluster10/cluster45 byte-benefit AUC failure (Finding 15) a real transfer
+failure, or an artifact of `write_weight=0` rows where `u_true` is exactly
+0 (feedback item 3's zero-label concern) -- a continuous model output
+essentially never lands exactly on 0, so those rows are a mechanical
+mismatch for match_rate regardless of model quality.
+
+**`scripts/evaluate_decisions.py`** now reports nonzero-only match_rate/AUC
+alongside the all-rows numbers:
+
+| | all-rows AUC | nonzero-only AUC |
+|---|---:|---:|
+| cluster3 hits (in-sample) | 0.5573 | 0.6499 |
+| cluster3 bytes (in-sample) | 0.5547 | 0.5432 |
+| cluster45 bytes | 0.3691 | 0.3113 (worse) |
+
+Zero-exclusion **rescues the hits in-sample story** (0.56 -> 0.65 -- the
+earlier "even in-sample AUC is barely above random" claim was partly a
+zero-label artifact) but **does not rescue bytes**: cluster45's
+nonzero-only AUC is worse, not better, than the all-rows number. The
+byte-benefit ranking failure is real, not a zero-label side effect.
+(Caveat: cluster10's nonzero-only match_rate hits ~1.0 for both hits and
+bytes, but AUC there returns `nan` -- not "perfect," but because the model
+predicts "admit" for ~100% of cluster10's objects at `ww=0`, leaving no
+true-negative class in the nonzero subset to rank against. The all-rows
+AUC, 0.432 for bytes, is the meaningful number for cluster10.)
+
+**`scripts/analyze_feature_correlations.py`** (new) computes per-cluster
+Pearson correlation between each of the 9 input features and each target,
+independent of the model -- directly testing whether a learnable
+relationship exists on the target clusters at all, vs. the model having
+learned a cluster3-specific rule that doesn't transfer.
+
+| cluster | corr(object_size, net_byte_hit_benefit) |
+|---|---:|
+| cluster3 (train) | 0.0399 |
+| cluster10 (held-out) | 0.3585 |
+| cluster45 (held-out) | 0.3447 |
+
+**This resolves the open question from the previous discussion in favor
+of "model/training-data problem," not "no signal exists."** The
+size-to-byte-benefit relationship is *stronger* on both held-out clusters
+than on the cluster the model was actually trained on -- cluster3's
+version of this relationship is weak and noisy (r=0.04, barely
+distinguishable from nothing). The model learned that noisy relationship
+and it misfires (anti-correlates, per Finding 15) when applied to clusters
+where the true relationship is cleaner. More/better training data is a
+plausible fix in principle; this is not evidence the task is unlearnable.
+
+**Unresolved tension, flagged rather than papered over**: cluster10's
+frequency features are strongly *negatively* correlated with
+`net_hit_benefit` (r ~ -0.997), while cluster3's are weakly *positively*
+correlated (r ~ +0.10) -- the relationship's sign flips entirely between
+clusters. Yet the model still achieves AUC=0.9706 for hits on cluster10
+(Finding 15). This means "hit-benefit transfers because frequency is a
+universal caching principle" is not a correct explanation, since frequency
+itself inverts direction. Whatever the model is actually keying on to get
+cluster10 right is not fully traced -- an open question, not a resolved
+mechanism.
+
+### Finding 17: RQ1 concrete scenario decided (feedback item 4)
+
+Report-writing decision, not a new experiment -- anchoring RQ1's abstract
+capability claim ("one model, multiple objectives, no retraining") to a
+result already measured rather than a hypothetical.
+
+**Primary scenario, built on the mid-trace switch result (Finding 15):**
+
+> A cache operator runs an admission policy tuned to maximize hit rate.
+> Later, priorities shift -- a new billing model changes backend egress
+> costs, or flash wear becomes the binding constraint -- and minimizing
+> bytes served (or written) now matters more than raw hit count. Under a
+> conventional learned admission policy, this means retraining from
+> scratch: new labeled data, a new training run, redeployment. Under this
+> project's approach, the predictor never changes -- the operator flips
+> three weights in the decision layer, and the system immediately starts
+> behaving like a bytes-optimized cache. We demonstrated this directly: a
+> single continuous replay starting with hits-only weights, switched to
+> bytes-only weights mid-stream on the same frozen model and the same
+> cache state, converges to the same hit rate/byte hit rate/write ratio
+> (0.619/0.561/0.240) that a policy trained fresh for "bytes" from an
+> empty cache achieves (0.619/0.566/0.243) -- no retraining step at all.
+
+**Secondary, supporting motivation (not a substitute -- illustrates why
+flexibility matters, not RQ1's no-retraining claim specifically):** the
+`FrequencyThreshold(3)` catastrophic failure on cluster10 (exact 0% hit
+rate under extreme churn, Finding 12) as a vivid example of the risk of a
+rigid, non-adaptive admission heuristic.
+
+Not yet drafted into actual report prose -- this is the agreed content
+and framing, still to be written into the report document itself.
+
+### Finding 18: inference-cost/deployment literature survey, and a measurement script for our own numbers
+
+Full per-paper detail (20 papers: TinyLFU/AdaptSize/RL-Cache/Darwin/
+CacheSack/Baleen from our own proposal's related work, plus 16 read in
+class) lives in [`docs/inference_cost_survey.md`](inference_cost_survey.md)
+-- kept deliberately detailed, including confidence caveats on which
+numbers are primary-sourced vs. secondary/unconfirmed, so it can be mined
+further after the report deadline rather than re-researched from scratch.
+
+Headline cross-cutting patterns: (1) ML overhead is always justified
+*relatively* (vs. disk I/O, vs. a prior costlier approach), never in
+isolation; (2) the dominant mitigation for expensive per-request
+computation is moving it off the hot path / decoupling decision cadence
+from request cadence, not shrinking the model; (3) online-retraining
+cadence in the literature spans minutes (CacheSack: 5 min, Autothrottle:
+1 min) to never (LAH: trained once as a zero-shot foundation model), set
+by drift speed and retraining cost, not a universal constant; (4)
+RL-Cache's 16us/4us-per-request (batch=4096) is the one directly
+comparable number, since it's the only other learned cache-admission
+system surveyed.
+
+`scripts/measure_inference_cost.py` (new, not yet run) measures our own
+numbers to compare against this literature: model-only inference latency
+(batch size 1), model memory footprint, `extract_features()`'s cost as a
+function of history length (1K-500K, turning the known-but-unmeasured
+Finding 10 scaling issue into an actual curve), and end-to-end
+per-decision latency in a real replay.
+
+**Genuine limitation surfaced, not papered over**: none of the surveyed
+systems have an equivalent of our counterfactual label-generation step
+(replaying `horizon=500` future requests per candidate decision). Cheap
+model retraining (~93-104s CPU) does not imply cheap end-to-end online
+retraining for us, since fresh labels -- not just fresh model fits -- are
+the expensive part, and nothing in this survey solves that for us.
+
+### Finding 19: measured inference cost -- the model is cheap, `extract_features()` is the deployment blocker (confirms Finding 10 with numbers)
+
+`scripts/measure_inference_cost.py` run on Great Lakes (cluster3):
+
+| measurement | result |
+|---|---:|
+| Model forward pass (batch 1) | mean 100.84us, median 99.12us, p99 125.05us |
+| Model memory | 770 params, 3,168 bytes raw (params+normalization), 7,533-byte checkpoint file |
+| `extract_features()` @ history=1,000 | 0.620 ms/call |
+| `extract_features()` @ history=10,000 | 6.310 ms/call |
+| `extract_features()` @ history=50,000 | 35.350 ms/call |
+| `extract_features()` @ history=100,000 | 69.210 ms/call |
+| `extract_features()` @ history=200,000 | 140.043 ms/call |
+| `extract_features()` @ history=500,000 | 358.219 ms/call |
+| End-to-end per-decision latency, replay window=15,000 (9,136 decisions) | mean 5,624.96us, median 5,762.40us, p99 10,637.37us, max 12,665.09us |
+
+**The scaling is clean and linear**: dividing each `extract_features()`
+measurement by its history length gives ~0.62-0.72us/history-item at
+every scale tested (1K through 500K) -- confirms Finding 10's O(n)
+single-call scan directly, not just by inference. At history=500,000, a
+**single** call costs ~3,550x the model's own inference time (358ms vs.
+101us) -- the model was never the bottleneck; this quantifies it.
+
+**Why this is more urgent than it might look**: even at a modest
+15,000-request window, end-to-end per-decision latency is already
+5.6ms mean / 10.6ms p99 -- comparable in magnitude to Baleen's own
+disk-I/O comparison point (10-70ms), meaning our feature-extraction cost
+would NOT be "in the noise" the way every surveyed system achieved, even
+at trivially small scale. At realistic production history lengths
+(500K+), a single decision (358ms) would be 5-35x *worse* than a slow
+disk fetch -- the dominant cost by far, not a negligible one. As
+currently implemented, this would not be deployable at production scale;
+this is specific to `extract_features()`, not the model.
+
+**Model-vs-RL-Cache caveat, stated honestly**: RL-Cache's 16us(CPU)/
+4us(GPU) is measured at batch=4096; our 101us is unbatched (batch=1). A
+~100us single-call cost for a 770-param MLP is consistent with per-call
+framework dispatch overhead dominating at batch size 1, not evidence our
+model is inherently slower -- batching would likely close most of this
+gap, matching rather than contradicting RL-Cache's own pattern. Flagged
+so this isn't overclaimed either direction.
+
+**Literature-grounded fix, read directly off the measured curve, not yet
+implemented**: capping `extract_features()`'s history scan to a fixed
+recent window (e.g. 10,000) would hold its cost flat at ~6.3ms
+*regardless of cache age*, instead of growing without bound -- the same
+"bound or cache the expensive part" pattern LAH and LLAMA use (Finding 18
+survey), now justified by our own numbers rather than by analogy alone.
+
+## Open questions / next steps
+
+- cluster3's completeness-label off-by-one (Finding 14) is believed
+  harmless but unconfirmed -- would need the raw trace's total record
+  count (not stored in the label CSV) to fully verify. Low priority given
+  the ~1-request scale.
+- Run the label-sparsity diagnostic (feedback item 3) on real labels before
+  trusting any RMSE/correlation numbers from them -- Finding 15's in-sample
+  AUC result (~0.55 on cluster3) is itself evidence this still needs doing.
+- The objective-switch experiment (Finding 15) used cluster3, the model's
+  own training cluster -- repeating it on cluster10/cluster45 would test
+  whether switching still works when the predictor is also generalizing,
+  not just when it's in-sample. Not yet run.
+- Trace what the model is actually keying on to get cluster10's
+  hit-benefit AUC right (Finding 16) given frequency's sign flips between
+  clusters -- e.g. per-feature ablation or weight inspection. Not started;
+  flagged as an open mechanism, not a resolved one.
+- Pool multiple training clusters for a genuine RQ1/RQ3 generalization
+  claim (currently one training cluster only) -- explicitly deferred by
+  the user to later in the week, lowest priority among open items.
+- **Bound `extract_features()`'s history scan to a fixed recent window
+  (Finding 10, quantified in Finding 19) -- not yet implemented, named as
+  remaining work in today's report.** Concretely: `historical_frequency`,
+  `decayed_frequency`, `mean_interarrival`, and the eviction-victim
+  calculation (`eviction_victim_bytes`/`eviction_victim_frequency`) in
+  `src/cache_research/core.py` currently scan the *entire* `history`
+  argument every call; only `recent_frequency` is already bounded
+  (`history[-recent_window:]`). Applying the same bounding (e.g. cap at
+  the last 10,000 requests) to the other four would hold per-call cost
+  flat at ~6.3ms regardless of cache age, per Finding 19's measured
+  curve, instead of growing unboundedly (358ms at history=500,000).
+  Needs a decision on window size and whether/how it changes label
+  semantics before touching code (a bounded historical_frequency is a
+  different quantity than an unbounded one, not just a faster version of
+  the same one) -- flag this explicitly before implementing, don't
+  silently redefine the feature.

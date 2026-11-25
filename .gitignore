@@ -39,10 +39,6 @@ models/*.pt
 models/*.pth
 models/*.ckpt
 
-# ==========================================
-# Generated Results
-# ==========================================
-results/
 
 # ==========================================
 # Cluster Logs
@@ -59,3 +55,6 @@ slurm-*.err
 *.bak
 *.swp
 .ipynb_checkpoints/
+PROJECT_CONTEXT_MULTI_OBJECTIVE_CACHE_ADMISSION.md:Zone.Identifier
+
+reports/
