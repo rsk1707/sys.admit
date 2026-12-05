@@ -34,6 +34,7 @@ from cache_research.core import (
     LRUCache,
     Metrics,
     FrequencyThreshold,
+    FeatureTracker,
     counterfactual,
     step,
 )
@@ -82,16 +83,18 @@ def find_resume_position(output_path: Path) -> int:
 
 
 def rebuild_state(trace, upto_position, cache_capacity, policy):
-    """Fast replay (no labeling) to rebuild cache/policy state up to upto_position.
+    """Fast replay (no labeling) to rebuild cache/policy/feature state.
 
     This is cheap relative to labeling: no counterfactual replay, no
     cache/policy cloning, just the plain O(1)-per-step admission path.
     """
     cache = LRUCache(cache_capacity)
     metrics = Metrics()
+    tracker = FeatureTracker()
     for request in trace[:upto_position]:
         step(cache, request, metrics, policy)
-    return cache
+        tracker.observe(request)
+    return cache, tracker
 
 
 def generate(trace, cache_capacity, horizon, output_path, progress_every, resume_from):
@@ -100,11 +103,12 @@ def generate(trace, cache_capacity, horizon, output_path, progress_every, resume
     if resume_from > 0:
         print(f"Resuming from trace position {resume_from}", flush=True)
         t0 = time.time()
-        cache = rebuild_state(trace, resume_from, cache_capacity, policy)
+        cache, tracker = rebuild_state(trace, resume_from, cache_capacity, policy)
         print(f"  state rebuilt in {time.time() - t0:.1f}s", flush=True)
         mode, write_header = "a", False
     else:
         cache = LRUCache(cache_capacity)
+        tracker = FeatureTracker()
         mode, write_header = "w", True
 
     main_metrics = Metrics()
@@ -121,6 +125,7 @@ def generate(trace, cache_capacity, horizon, output_path, progress_every, resume
                 cf = counterfactual(
                     cache, request, future,
                     continuation=policy, history=trace[:j],
+                    tracker=tracker,
                 )
                 row = {
                     "trace_position": j,
@@ -146,6 +151,7 @@ def generate(trace, cache_capacity, horizon, output_path, progress_every, resume
                         flush=True,
                     )
             step(cache, request, main_metrics, policy)
+            tracker.observe(request)
         file.flush()
 
     return n_rows
