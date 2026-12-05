@@ -1,47 +1,30 @@
 #!/usr/bin/env python3
-"""Decision-level evaluation of the real-data consequence predictor.
+"""Decision-level evaluation + Checkpoint 2 AUC hygiene diagnostics.
 
-Addresses checkpoint feedback item 6: since the admission decision depends
-only on the SIGN of the utility score U, grade the model there directly --
-match rate (does the model's admit/reject call agree with the label's own
-admit/reject call) and AUC (does ranking objects by predicted utility
-separate "admitting truly helps" from "it doesn't") -- rather than relying
-only on net_hit_benefit/net_byte_hit_benefit RMSE (train_real.py), which
-measures magnitude error, not decision-outcome error.
-
-True utility/decision come directly from each row's own counterfactual
-labels (no model involved). Predicted utility/decision come from running
-the trained model on the same rows' feature columns. Reuses the same
-(cluster x preference x write_weight) grid already swept in
-evaluate_real_policies.py, including its convention of fitting utility
-scales ONCE on cluster3 (the training cluster) and reusing them unchanged
-on cluster10/cluster45 -- a frozen decision layer, not recalibrated per
-cluster, matching the deployment scenario RQ3 is actually testing.
-
-Pure label-level computation (no trace replay), so this is cheap -- no
-extract_features() cost caveat applies here.
-
-Also reports a nonzero-only variant of match_rate and AUC alongside the
-all-rows numbers, addressing feedback item 3's zero-label concern applied
-directly to this metric: at write_weight=0, a large fraction of rows have
-u_true exactly 0 (no counterfactual difference between admit and reject),
-and a continuous model output essentially never lands exactly on 0 --
-so every zero-true-utility row is mechanically a "mismatch" for
-match_rate, and gets folded into AUC's negative class, regardless of
-whether the model is any good. The nonzero-only columns strip those rows
-out to show the model's actual decision-level skill on the rows where the
-label carries real information.
+Professor feedback:
+  - Report label class balance per cluster.
+  - Report AUC of frequency alone as a one-feature predictor.
+  - Handle zero labels the same way in every AUC (nonzero-only primary).
+  - Optional byte proxy: ΔB̂ = ΔĤ * size.
 
 Run from the repository root:
     PYTHONPATH=src python scripts/evaluate_decisions.py
+    PYTHONPATH=src python scripts/evaluate_decisions.py --byte-proxy
 """
+from __future__ import annotations
+
+import argparse
 import itertools
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import torch
-from torch import nn
+
+from cache_research.learned import (
+    fit_real_scales,
+    load_mlp_checkpoint,
+    predict_consequences,
+)
 
 CHECKPOINT_PATH = Path("models/mlp_real_multioutput_v1.pt")
 CLUSTER3_LABELS = Path("results/real_trace/cluster3_horizon500.csv")
@@ -51,44 +34,13 @@ LABEL_CSVS = {
     "cluster45": Path("results/real_trace/cluster45_horizon500.csv"),
 }
 OUT_PATH = Path("results/real_trace/real_decision_evaluation.csv")
+DIAG_PATH = Path("results/real_trace/real_label_auc_diagnostics.csv")
 
-TARGETS = ["net_hit_benefit", "net_byte_hit_benefit"]
 PREFERENCES = {"hits": (1.0, 0.0), "bytes": (0.0, 1.0), "balanced": (0.5, 0.5)}
 WRITE_WEIGHTS = (0.0, 1.0)
 
 
-def load_model(path):
-    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    if checkpoint["target_names"] != TARGETS:
-        raise ValueError("Expected shared model with hit and byte-hit outputs")
-    model = nn.Sequential(
-        nn.Linear(checkpoint["input_dim"], checkpoint["hidden_dim"]),
-        nn.ReLU(),
-        nn.Linear(checkpoint["hidden_dim"], checkpoint["output_dim"]),
-    )
-    model.load_state_dict(checkpoint["model_state_dict"])
-    model.eval()
-    return model, checkpoint
-
-
-def fit_real_scales(labels_csv: Path) -> dict:
-    """Utility-weight scales fit on cluster3's own labels (the training
-    cluster) -- same convention as evaluate_real_policies.py."""
-    df = pd.read_csv(labels_csv)
-    h = df["net_hit_benefit"].to_numpy(dtype=float)
-    b = df["net_byte_hit_benefit"].to_numpy(dtype=float)
-    s = df["object_size"].to_numpy(dtype=float)
-    return {
-        "hits_rms": float(np.sqrt(np.mean(h ** 2))),
-        "bytes_rms": float(np.sqrt(np.mean(b ** 2))),
-        "write_mean_size": float(s.mean()),
-    }
-
-
 def rankdata_average(a: np.ndarray) -> np.ndarray:
-    """Average-rank (1-indexed), ties split evenly -- same convention as
-    scipy.stats.rankdata(method="average"), reimplemented here since scipy
-    isn't already a project dependency."""
     sorter = np.argsort(a, kind="mergesort")
     inv = np.empty_like(sorter)
     inv[sorter] = np.arange(len(a))
@@ -102,8 +54,6 @@ def rankdata_average(a: np.ndarray) -> np.ndarray:
 
 
 def roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
-    """AUC via its equivalence to the Mann-Whitney U statistic: the
-    probability a random true-positive outranks a random true-negative."""
     y_true = np.asarray(y_true, dtype=bool)
     n_pos = int(y_true.sum())
     n_neg = len(y_true) - n_pos
@@ -114,29 +64,119 @@ def roc_auc(y_true: np.ndarray, y_score: np.ndarray) -> float:
     return float((sum_ranks_pos - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
 
 
-def main():
-    model, checkpoint = load_model(CHECKPOINT_PATH)
-    feature_names = checkpoint["feature_names"]
-    mean = np.asarray(checkpoint["mean"], dtype=np.float32)
-    std = np.asarray(checkpoint["std"], dtype=np.float32)
-    target_mean = np.asarray(checkpoint["target_mean"], dtype=np.float32)
-    target_std = np.asarray(checkpoint["target_std"], dtype=np.float32)
+def class_balance(values: np.ndarray) -> dict:
+    values = np.asarray(values, dtype=float)
+    n = len(values)
+    n_pos = int(np.sum(values > 0))
+    n_neg = int(np.sum(values < 0))
+    n_zero = int(np.sum(values == 0))
+    return {
+        "n": n,
+        "pos": n_pos,
+        "neg": n_neg,
+        "zero": n_zero,
+        "pos_pct": 100 * n_pos / n if n else float("nan"),
+        "neg_pct": 100 * n_neg / n if n else float("nan"),
+        "zero_pct": 100 * n_zero / n if n else float("nan"),
+    }
 
+
+def auc_pair(y_score: np.ndarray, y_label: np.ndarray) -> tuple[float, float]:
+    """Return (auc_all_rows with zeros as negative, auc_nonzero_only).
+
+    Zero-label handling is identical for every scorer: all-rows treats
+    label==0 as the negative class; nonzero-only drops zeros entirely.
+    """
+    y_label = np.asarray(y_label, dtype=float)
+    y_score = np.asarray(y_score, dtype=float)
+    auc_all = roc_auc(y_label > 0, y_score)
+    nonzero = y_label != 0
+    auc_nz = roc_auc(y_label[nonzero] > 0, y_score[nonzero]) if nonzero.any() else float("nan")
+    return auc_all, auc_nz
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--byte-proxy", action="store_true")
+    parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT_PATH)
+    parser.add_argument("--out", type=Path, default=OUT_PATH)
+    parser.add_argument("--diag-out", type=Path, default=DIAG_PATH)
+    args = parser.parse_args()
+
+    model, checkpoint = load_mlp_checkpoint(args.checkpoint)
+    feature_names = checkpoint["feature_names"]
     scales = fit_real_scales(CLUSTER3_LABELS)
-    print(f"Real-data utility scales (fit on cluster3, frozen for all clusters): {scales}")
+    print(f"scales={scales} byte_proxy={args.byte_proxy}")
 
     records = []
-    for cluster_name, csv_path in LABEL_CSVS.items():
-        df = pd.read_csv(csv_path)
+    diagnostics = []
 
-        X = df[feature_names].to_numpy(dtype=np.float32)
-        X_norm = torch.from_numpy((X - mean) / std)
-        with torch.no_grad():
-            predicted = model(X_norm).numpy() * target_std + target_mean
-        h_pred, b_pred = predicted[:, 0], predicted[:, 1]
+    for cluster_name, csv_path in LABEL_CSVS.items():
+        if not csv_path.exists():
+            raise FileNotFoundError(
+                f"Missing label CSV for {cluster_name}: {csv_path}\n"
+                "See docs/HANDOFF_SRI.md for required artifacts."
+            )
+        df = pd.read_csv(csv_path)
         h_true = df["net_hit_benefit"].to_numpy(dtype=float)
         b_true = df["net_byte_hit_benefit"].to_numpy(dtype=float)
         s = df["object_size"].to_numpy(dtype=float)
+        freq = df["historical_frequency"].to_numpy(dtype=float)
+
+        h_bal = class_balance(h_true)
+        b_bal = class_balance(b_true)
+        print(
+            f"\n{cluster_name} label balance: "
+            f"hit pos/neg/zero={h_bal['pos_pct']:.1f}/{h_bal['neg_pct']:.1f}/{h_bal['zero_pct']:.1f}% | "
+            f"byte pos/neg/zero={b_bal['pos_pct']:.1f}/{b_bal['neg_pct']:.1f}/{b_bal['zero_pct']:.1f}%",
+            flush=True,
+        )
+
+        # Frequency-alone AUC (same zero handling as model AUCs).
+        freq_hit_all, freq_hit_nz = auc_pair(freq, h_true)
+        freq_byte_all, freq_byte_nz = auc_pair(freq, b_true)
+        print(
+            f"  frequency-alone AUC hits: all={freq_hit_all:.4f} nonzero={freq_hit_nz:.4f} | "
+            f"bytes: all={freq_byte_all:.4f} nonzero={freq_byte_nz:.4f}",
+            flush=True,
+        )
+        diagnostics.append({
+            "cluster": cluster_name,
+            "target": "net_hit_benefit",
+            **{f"label_{k}": v for k, v in h_bal.items()},
+            "frequency_auc_all": freq_hit_all,
+            "frequency_auc_nonzero": freq_hit_nz,
+        })
+        diagnostics.append({
+            "cluster": cluster_name,
+            "target": "net_byte_hit_benefit",
+            **{f"label_{k}": v for k, v in b_bal.items()},
+            "frequency_auc_all": freq_byte_all,
+            "frequency_auc_nonzero": freq_byte_nz,
+        })
+
+        X = df[feature_names].to_numpy(dtype=np.float32)
+        h_pred, b_pred_model = predict_consequences(checkpoint, model, X)
+        b_pred = h_pred * s if args.byte_proxy else b_pred_model
+
+        # Target-level AUC (helps vs not), independent of preference weights.
+        hit_auc_all, hit_auc_nz = auc_pair(h_pred, h_true)
+        byte_auc_all, byte_auc_nz = auc_pair(b_pred, b_true)
+        diagnostics[-2].update({
+            "model_auc_all": hit_auc_all,
+            "model_auc_nonzero": hit_auc_nz,
+            "byte_proxy": args.byte_proxy,
+        })
+        diagnostics[-1].update({
+            "model_auc_all": byte_auc_all,
+            "model_auc_nonzero": byte_auc_nz,
+            "byte_proxy": args.byte_proxy,
+        })
+        print(
+            f"  model AUC hits: all={hit_auc_all:.4f} nonzero={hit_auc_nz:.4f} | "
+            f"bytes: all={byte_auc_all:.4f} nonzero={byte_auc_nz:.4f}",
+            flush=True,
+        )
 
         for preference, write_weight in itertools.product(PREFERENCES, WRITE_WEIGHTS):
             hit_w, byte_w = PREFERENCES[preference]
@@ -150,53 +190,38 @@ def main():
                 + byte_w * b_pred / scales["bytes_rms"]
                 - write_weight * s / scales["write_mean_size"]
             )
-            # Same sign convention as analyze_real_objectives.py's
-            # sign_difference_pct: np.sign(0) == 0 is its own class, so a
-            # true-zero vs. a nonzero prediction counts as a mismatch. At
-            # write_weight=0 a large share of rows have u_true exactly 0
-            # (feedback item 3's zero-label concern): those rows can NEVER
-            # match, since a continuous model output is essentially never
-            # exactly 0, which mechanically caps match_rate regardless of
-            # model quality. Report both the all-rows number and a
-            # nonzero-only number restricted to rows where the label
-            # actually implies a preference, so the zero-driven floor is
-            # visible rather than silently baked into one number.
             zero_mask = u_true == 0
-            zero_pct = 100 * float(np.mean(zero_mask))
             nonzero_mask = ~zero_mask
-
             match_rate = float(np.mean(np.sign(u_pred) == np.sign(u_true)))
             match_rate_nonzero = (
                 float(np.mean(np.sign(u_pred[nonzero_mask]) == np.sign(u_true[nonzero_mask])))
                 if nonzero_mask.any() else float("nan")
             )
-            auc = roc_auc(u_true > 0, u_pred)
-            auc_nonzero = (
-                roc_auc(u_true[nonzero_mask] > 0, u_pred[nonzero_mask])
-                if nonzero_mask.any() else float("nan")
-            )
+            auc_all, auc_nz = auc_pair(u_pred, u_true)
             record = dict(
                 cluster=cluster_name, preference=preference, write_weight=write_weight,
-                samples=len(df), zero_utility_pct=zero_pct,
+                byte_proxy=args.byte_proxy, samples=len(df),
+                zero_utility_pct=100 * float(np.mean(zero_mask)),
                 match_rate=match_rate, match_rate_nonzero=match_rate_nonzero,
-                auc=auc, auc_nonzero=auc_nonzero,
+                auc=auc_all, auc_nonzero=auc_nz,
                 true_admit_pct=100 * float(np.mean(u_true > 0)),
                 pred_admit_pct=100 * float(np.mean(u_pred > 0)),
             )
             records.append(record)
             print(
-                f"{cluster_name} [{preference}, ww={write_weight}]: "
-                f"zero_utility={zero_pct:.1f}% "
-                f"match_rate={match_rate:.4f} (nonzero-only={match_rate_nonzero:.4f}) "
-                f"auc={auc:.4f} (nonzero-only={auc_nonzero:.4f}) "
+                f"  [{preference}, ww={write_weight}]: "
+                f"match={match_rate:.4f}/{match_rate_nonzero:.4f} "
+                f"auc={auc_all:.4f}/{auc_nz:.4f} "
                 f"true_admit={record['true_admit_pct']:.1f}% "
                 f"pred_admit={record['pred_admit_pct']:.1f}%",
                 flush=True,
             )
 
-    OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    pd.DataFrame(records).to_csv(OUT_PATH, index=False)
-    print(f"\nWrote {OUT_PATH}")
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(records).to_csv(args.out, index=False)
+    pd.DataFrame(diagnostics).to_csv(args.diag_out, index=False)
+    print(f"\nWrote {args.out}")
+    print(f"Wrote {args.diag_out}")
 
 
 if __name__ == "__main__":
