@@ -1,10 +1,10 @@
 
-"""Replay validation workloads with a frozen multi-consequence admission MLP.
+"""Replay synthetic workloads with a frozen multi-consequence admission MLP.
 
 Run from repository root:
     PYTHONPATH=src python scripts/evaluate_policies.py --split val
-
-Test data are deliberately unsupported by this exploratory evaluator.
+    PYTHONPATH=src python scripts/evaluate_policies.py --split test \\
+        --output-dir results/policies/test
 """
 
 import argparse
@@ -25,6 +25,7 @@ from cache_research.core import (
     Metrics,
     always_admit,
     extract_features,
+    size_threshold,
     step,
 )
 from cache_research.synthetic import generate_zipf_trace
@@ -32,8 +33,11 @@ from cache_research.synthetic import generate_zipf_trace
 
 STEM = re.compile(
     r"^alpha(?P<alpha>[0-9.]+)_cap(?P<capacity>\d+)_"
-    r"(?P<size_dist>uniform|lognormal)_seed(?P<seed>\d+)$"
+    r"(?P<size_dist>uniform|lognormal)_seed(?P<seed>\d+)"
+    r"(?:_churn(?P<churn_phases>\d+)_oh(?P<one_hit>[0-9.]+))?$"
 )
+EXPECTED_TRACES = {"train": 54, "val": 36, "test": 54}
+FREQUENCY_KS = (1, 2, 3, 4, 5)
 
 TARGETS = [
     "net_hit_benefit",
@@ -195,6 +199,9 @@ def parse_trace(path):
     config["alpha"] = float(config["alpha"])
     config["capacity"] = int(config["capacity"])
     config["seed"] = int(config["seed"])
+    config["churn_phases"] = int(config["churn_phases"] or 1)
+    config["one_hit_fraction"] = float(config["one_hit"] or 0.0)
+    config.pop("one_hit", None)
 
     return config
 
@@ -242,9 +249,9 @@ def main():
 
     parser.add_argument(
         "--split",
-        choices=["val"],
+        choices=["val", "test"],
         default="val",
-        help="Only validation is supported during policy development",
+        help="val for development; test for held-out final numbers",
     )
 
     parser.add_argument(
@@ -268,7 +275,8 @@ def main():
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("results/policies/val"),
+        default=None,
+        help="Defaults to results/policies/{split}",
     )
 
     parser.add_argument(
@@ -293,6 +301,8 @@ def main():
     )
 
     args = parser.parse_args()
+    if args.output_dir is None:
+        args.output_dir = Path(f"results/policies/{args.split}")
 
     if args.max_traces is not None and args.max_traces < 1:
         parser.error("--max-traces must be positive")
@@ -323,7 +333,7 @@ def main():
     model, checkpoint = load_model(args.checkpoint)
 
     # -------------------------------------------------------
-    # Discover validation traces
+    # Discover traces for the requested split
     # -------------------------------------------------------
 
     paths = sorted(
@@ -332,12 +342,13 @@ def main():
 
     if not paths:
         raise FileNotFoundError(
-            f"No validation CSVs under {args.data_root / args.split}"
+            f"No CSVs under {args.data_root / args.split}"
         )
 
-    if args.max_traces is None and len(paths) != 36:
+    expected = EXPECTED_TRACES[args.split]
+    if args.max_traces is None and len(paths) != expected:
         raise ValueError(
-            f"Expected 36 validation traces, got {len(paths)}"
+            f"Expected {expected} {args.split} traces, got {len(paths)}"
         )
 
     if args.max_traces:
@@ -376,12 +387,20 @@ def main():
         )
 
         if (
-            metadata.get("split") != "val"
+            metadata.get("split") != args.split
+            or metadata.get("alpha") != cfg["alpha"]
+            or metadata.get("capacity") != cfg["capacity"]
+            or metadata.get("size_dist") != cfg["size_dist"]
             or metadata.get("seed") != cfg["seed"]
         ):
             raise ValueError(
                 f"Invalid metadata for {path.name}"
             )
+
+        churn_phases = int(metadata.get("churn_phases", cfg["churn_phases"]))
+        one_hit_fraction = float(
+            metadata.get("one_hit_fraction", cfg["one_hit_fraction"])
+        )
 
         # Recreate the complete original request stream.
         trace = generate_zipf_trace(
@@ -390,21 +409,31 @@ def main():
             zipf_alpha=cfg["alpha"],
             size_dist=cfg["size_dist"],
             seed=cfg["seed"],
+            churn_phases=churn_phases,
+            one_hit_fraction=one_hit_fraction,
         )
 
         common = {
             "trace": path.stem,
             **cfg,
+            "churn_phases": churn_phases,
+            "one_hit_fraction": one_hit_fraction,
         }
 
         # ---------------------------------------------------
-        # Reference admission policies
+        # Reference admission policies (tuned frequency/size)
         # ---------------------------------------------------
 
-        for name, policy in (
-            ("always_admit", always_admit),
-            ("frequency_3", FrequencyThreshold(3)),
-        ):
+        baselines = [("always_admit", always_admit)]
+        baselines += [
+            (f"frequency_{k}", FrequencyThreshold(k)) for k in FREQUENCY_KS
+        ]
+        sizes = [request.size for request in trace]
+        for pct in (25, 50, 75):
+            threshold = int(sorted(sizes)[max(0, int(len(sizes) * pct / 100) - 1)])
+            baselines.append((f"size_p{pct}_{threshold}", size_threshold(threshold)))
+
+        for name, policy in baselines:
             outcome = replay(
                 trace,
                 cfg["capacity"],
@@ -523,8 +552,9 @@ def main():
         "write_weights": args.write_weights,
         "traces": len(paths),
         "note": (
-            "Exploratory validation replay, "
-            "not held-out test performance"
+            "Held-out synthetic test replay"
+            if args.split == "test"
+            else "Validation replay for development comparisons"
         ),
     }
 
