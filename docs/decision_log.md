@@ -720,8 +720,88 @@ recent window (e.g. 10,000) would hold its cost flat at ~6.3ms
 "bound or cache the expensive part" pattern LAH and LLAMA use (Finding 18
 survey), now justified by our own numbers rather than by analogy alone.
 
+### Finding 20: Checkpoint 2 feedback branch (`feedback/chkpt2-final-experiments`) -- implementation verified, one real bug fixed, P0 run and reviewed
+
+A teammate implemented all five substantive Checkpoint 2 feedback items on
+a separate branch (tuned frequency/size baselines, decision-level AUC
+hygiene with class balance and a frequency-alone baseline, a byte-benefit
+proxy `ΔB̂ = ΔĤ × size`, utility-threshold calibration for the switch
+collapse, and an O(1) `FeatureTracker` replacing the full-history scan).
+`docs/HANDOFF.md` (that branch) has the full code index.
+
+**Bug found and fixed before trusting any P0 numbers**: `FeatureTracker`'s
+`decayed_frequency` was wrong on 99.4% of cache misses where the object
+had been seen before -- inflated by exactly 1/0.9 = 1.111x every time (a
+deterministic off-by-one in the decay recurrence: the just-observed
+occurrence's own contribution was added as `1.0` instead of `self.decay`).
+The existing unit test didn't catch it because its trace never has a
+repeat-key cache miss. Fixed in `src/cache_research/core.py` (one line);
+added a regression test (`tests/test_feature_tracker.py`) with a
+small-capacity cache that forces repeat-key misses, confirmed against a
+2,000-request stress trace (zero mismatches post-fix, exact matches
+pre-fix). Also parameterized `TRACE_ROOT` via a `TWITTER_TRACE_ROOT`
+env var (falls back to the existing hardcoded path) in the three scripts
+that load raw traces, removing the blocker preventing anyone but the
+original author from running the real-trace scripts.
+
+**P0 results, reviewed against the actual reviewer feedback -- two
+negative findings, not swept under the rug:**
+
+1. **Inference cost: a clean, convincing win.** `FeatureTracker` is
+   genuinely O(1) -- flat at 0.004-0.007ms regardless of history length
+   (1K-500K), vs. the scan's 0.14ms->94ms linear growth (~14,000x speedup
+   at 500K). NumPy vs. Torch confirms the reviewer's point directly:
+   5.8us vs. 36.4us single-call latency. End-to-end replay latency
+   dropped from ~5,625us/decision (pre-fix scan-based number, Finding 19)
+   to ~77us (Torch) / ~27us (NumPy).
+2. **AUC hygiene: cluster10's labels are confirmed degenerate**
+   (`label_neg = 0` exactly -- never negative, only zero or positive).
+   Frequency alone gets AUC ~ 0.0007 there (near-total anti-correlation),
+   while the model's AUC is 0.97 -- in the *opposite* direction, so the
+   model isn't simply mirroring the naive frequency signal. Sharpens
+   Finding 16's open question rather than resolving it: something else is
+   driving cluster10's high model AUC, still untraced.
+3. **Byte proxy transfers unevenly, as expected from Finding 5's size
+   profiles.** Fixes cluster10 dramatically (AUC 0.432 -> 0.971, because
+   cluster10's near-uniform sizes make the proxy numerically ~equal to the
+   already-well-transferring hit-benefit prediction) but does not reliably
+   help cluster45 (proxy AUC 0.466, still net anti-correlated) or cluster3.
+4. **NEGATIVE FINDING: the switch-collapse fix does not fix the collapse.**
+   Calibration moved hits-only's 2nd-half write ratio from exactly 0.0
+   (uncalibrated) to 0.00004 (calibrated) -- still a 0.043% accept rate,
+   still a near-total collapse. More importantly, the reviewer's actual
+   requirement ("each setting should do best on its own objective") still
+   fails post-calibration: hits-only's 2nd-half hit rate (0.378) is still
+   *below* bytes-only's (0.579), calibrated or not. The switch demo's
+   headline result (switching matches a fresh bytes-only run) still holds,
+   but the premise underneath it -- that hits-only is a genuine,
+   non-collapsed contrast condition -- does not.
+5. **NEGATIVE FINDING: no tested learned-policy configuration beats the
+   best tuned frequency/size baseline on object hit rate, on any of the
+   three clusters** -- including cluster3, the training cluster
+   (frequency_4: 0.6449 vs. best learned: 0.5940). On cluster10, the
+   learned policy only ties Always Admit by degenerating to "admit
+   everything"; separately, `frequency_2` through `frequency_5` *all*
+   collapse to near-zero hit rate there too (not just `frequency_3`,
+   extending the cluster10 heuristic-collapse story from Finding 12 --
+   there is no frequency threshold on this cluster that both avoids
+   collapse and beats the trivial baseline). This is a direct, unfavorable
+   answer to the reviewer's first open question and should be reported as
+   such, not reframed.
+
+Full result CSVs/JSON under `results/real_trace/` (`real_label_auc_diagnostics*.csv`,
+`real_objective_switch*.csv`, `real_policy_evaluation*.csv`, `inference_cost.json`).
+
 ## Open questions / next steps
 
+- **Fix the switch-collapse issue for real (Finding 20, item 4)** --
+  calibrating the threshold once on cluster3's aggregate label
+  distribution does not prevent the policy from progressively admitting
+  almost nothing as the replay proceeds within a single run. Possible
+  directions: recalibrate periodically within the replay rather than
+  once upfront, or investigate whether this is a cache-saturation effect
+  (few remaining objects clear a fixed bar) vs. a genuine threshold-drift
+  problem. Explicitly deferred by the user to revisit after P1.
 - cluster3's completeness-label off-by-one (Finding 14) is believed
   harmless but unconfirmed -- would need the raw trace's total record
   count (not stored in the label CSV) to fully verify. Low priority given
