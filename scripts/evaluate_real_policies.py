@@ -7,10 +7,23 @@ Checkpoint 2 professor feedback:
   - Optional byte proxy: predicted_ΔB := predicted_ΔH * object_size.
   - Uses O(1) FeatureTracker so WINDOW can be raised safely.
 
+Group 2 diagnostic (decision_log.md Finding 26, Diagnostic 2): this script
+has always used utility_threshold=0.0 for every cluster -- never tried a
+calibrated threshold. --calibrate computes, per cluster, an oracle
+threshold from THAT cluster's own label CSV (calibrate_utility_threshold,
+same mechanism as evaluate_decisions.py's oracle_tau column and
+evaluate_objective_switch.py's --adaptive). This isolates how much of the
+cross-cluster hit-rate gap is "we never tried the right threshold" vs. a
+genuine ranking failure -- it is a diagnostic upper bound (a deployment
+without retraining would not have a held-out cluster's own true labels),
+not a proposed deployment procedure.
+
 Run from the repository root:
     PYTHONPATH=src python scripts/evaluate_real_policies.py
     PYTHONPATH=src python scripts/evaluate_real_policies.py --byte-proxy
     PYTHONPATH=src python scripts/evaluate_real_policies.py --window 50000
+    PYTHONPATH=src python scripts/evaluate_real_policies.py --calibrate \\
+        --out results/real_trace/real_policy_evaluation_calibrated.csv
 """
 from __future__ import annotations
 
@@ -34,8 +47,10 @@ from cache_research.core import (
 )
 from cache_research.learned import (
     LearnedAdmissionPolicy,
+    calibrate_utility_threshold,
     fit_real_scales,
     load_mlp_checkpoint,
+    predict_consequences,
 )
 from cache_research.real_trace import iter_requests
 
@@ -48,9 +63,24 @@ CLUSTER3_LABELS = Path("results/real_trace/cluster3_horizon500.csv")
 OUT_DIR = Path("results/real_trace")
 
 CLUSTERS = [
-    {"name": "cluster3", "path": TRACE_ROOT / "cluster3.oracleGeneral.sample100.zst", "capacity": 12673},
-    {"name": "cluster10", "path": TRACE_ROOT / "cluster10.oracleGeneral.sample100.zst", "capacity": 55068},
-    {"name": "cluster45", "path": TRACE_ROOT / "cluster45.oracleGeneral.sample100.zst", "capacity": 96548},
+    {
+        "name": "cluster3",
+        "path": TRACE_ROOT / "cluster3.oracleGeneral.sample100.zst",
+        "capacity": 12673,
+        "labels": CLUSTER3_LABELS,
+    },
+    {
+        "name": "cluster10",
+        "path": TRACE_ROOT / "cluster10.oracleGeneral.sample100.zst",
+        "capacity": 55068,
+        "labels": Path("results/real_trace/cluster10_horizon500_budget.csv"),
+    },
+    {
+        "name": "cluster45",
+        "path": TRACE_ROOT / "cluster45.oracleGeneral.sample100.zst",
+        "capacity": 96548,
+        "labels": Path("results/real_trace/cluster45_horizon500.csv"),
+    },
 ]
 
 PREFERENCES = {"hits": (1.0, 0.0), "bytes": (0.0, 1.0), "balanced": (0.5, 0.5)}
@@ -94,10 +124,51 @@ def size_baselines_for_trace(trace):
     return baselines
 
 
+def oracle_taus_for_cluster(labels_csv, checkpoint, model, scales, byte_proxy):
+    """Diagnostic-only per-cluster thresholds (Finding 26, Diagnostic 2):
+    calibrate utility_threshold against THIS cluster's own true labels, one
+    tau per (preference, write_weight). Isolates "wrong threshold" from
+    "wrong ranking" -- not a deployable procedure (a real deployment would
+    not have a held-out cluster's own true labels available)."""
+    df = pd.read_csv(labels_csv)
+    feature_names = checkpoint["feature_names"]
+    X = df[feature_names].to_numpy(dtype=np.float32)
+    h_pred, b_pred_model = predict_consequences(checkpoint, model, X)
+    s = df["object_size"].to_numpy(dtype=float)
+    b_pred = h_pred * s if byte_proxy else b_pred_model
+    h_true = df["net_hit_benefit"].to_numpy(dtype=float)
+    b_true = df["net_byte_hit_benefit"].to_numpy(dtype=float)
+
+    taus = {}
+    for preference, write_weight in itertools.product(PREFERENCES, WRITE_WEIGHTS):
+        hit_w, byte_w = PREFERENCES[preference]
+        u_true = (
+            hit_w * h_true / scales["hits_rms"]
+            + byte_w * b_true / scales["bytes_rms"]
+            - write_weight * s / scales["write_mean_size"]
+        )
+        u_pred = (
+            hit_w * h_pred / scales["hits_rms"]
+            + byte_w * b_pred / scales["bytes_rms"]
+            - write_weight * s / scales["write_mean_size"]
+        )
+        taus[(preference, write_weight)] = calibrate_utility_threshold(u_pred, u_true)
+    return taus
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--window", type=int, default=15_000)
     parser.add_argument("--byte-proxy", action="store_true")
+    parser.add_argument(
+        "--calibrate", action="store_true",
+        help=(
+            "Diagnostic only (Finding 26): use a per-cluster oracle-"
+            "calibrated utility_threshold instead of the 0.0 this script "
+            "has always used. Isolates threshold-choice failures from "
+            "ranking failures; not a deployable no-retrain procedure."
+        ),
+    )
     parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT_PATH)
     parser.add_argument("--labels", type=Path, default=CLUSTER3_LABELS)
     parser.add_argument("--out", type=Path, default=OUT_DIR / "real_policy_evaluation.csv")
@@ -106,7 +177,7 @@ def main():
     model, checkpoint = load_mlp_checkpoint(args.checkpoint)
     scales = fit_real_scales(args.labels)
     print(f"Real-data utility scales (fit on cluster3): {scales}")
-    print(f"byte_proxy={args.byte_proxy} window={args.window}")
+    print(f"byte_proxy={args.byte_proxy} window={args.window} calibrate={args.calibrate}")
 
     records = []
     for cfg in CLUSTERS:
@@ -116,6 +187,11 @@ def main():
             for oid, size in iter_requests(cfg["path"], max_records=args.window)
         ]
         common = {"cluster": cfg["name"], "capacity": cfg["capacity"], "byte_proxy": args.byte_proxy}
+
+        taus = {}
+        if args.calibrate:
+            taus = oracle_taus_for_cluster(cfg["labels"], checkpoint, model, scales, args.byte_proxy)
+            print(f"  oracle taus: { {k: round(v, 4) for k, v in taus.items()} }", flush=True)
 
         baselines = [("always_admit", always_admit)]
         baselines += [(f"frequency_{k}", FrequencyThreshold(k)) for k in FREQUENCY_KS]
@@ -134,13 +210,16 @@ def main():
 
         for preference, write_weight in itertools.product(PREFERENCES, WRITE_WEIGHTS):
             hit_weight, byte_weight = PREFERENCES[preference]
+            tau = taus.get((preference, write_weight), 0.0)
             policy = LearnedAdmissionPolicy(
                 model, checkpoint, scales, hit_weight, byte_weight, write_weight,
                 byte_proxy=args.byte_proxy,
+                utility_threshold=tau,
             )
             outcome = replay(trace, cfg["capacity"], policy)
             print(
-                f"  learned[{preference}, ww={write_weight}]: hit_rate={outcome['hit_rate']:.4f} "
+                f"  learned[{preference}, ww={write_weight}, tau={tau:.4f}]: "
+                f"hit_rate={outcome['hit_rate']:.4f} "
                 f"byte_hit_rate={outcome['byte_hit_rate']:.4f} "
                 f"write_ratio={outcome['admitted_bytes_per_requested_byte']:.4f} "
                 f"({outcome['elapsed_seconds']:.1f}s)",
@@ -148,7 +227,8 @@ def main():
             )
             records.append({
                 **common, "policy": "learned", "preference": preference,
-                "write_weight": write_weight, **outcome,
+                "write_weight": write_weight, "calibrated": args.calibrate,
+                "utility_threshold": tau, **outcome,
             })
 
     args.out.parent.mkdir(parents=True, exist_ok=True)

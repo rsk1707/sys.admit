@@ -1042,22 +1042,410 @@ yet):**
    wiring fix (item 4) reproduces Finding 21's exact numbers faster --
    not required for correctness, since the numbers shouldn't change.
 
+### Finding 24: Great Lakes P0 re-run with the retrained model -- the switch-collapse was the validation-leak bug, not a calibration problem; cluster3's real-data RQ1 result flips positive; cluster10/cluster45 improve but stay negative
+
+User ran the retraining + re-evaluation plan from Finding 23. Results reviewed
+against the actual numbers, not assumed.
+
+**Headline, causal claim stated carefully: fixing the cluster10 validation
+leak (Finding 22.2) appears to have fixed the switch-collapse (Finding
+20.4) as a side effect, with no need for the adaptive recalibration
+mechanism (Finding 23's item 1).** Evidence: the **uncalibrated** run
+(`real_objective_switch_uncalibrated.csv`, threshold fixed at exactly 0,
+*zero code changed this session*) now satisfies the reviewer's actual
+requirement with the new model alone:
+
+| run (uncalibrated) | 2nd-half hit_rate | 2nd-half byte_hit_rate |
+|---|---:|---:|
+| hits_only | 0.7345 | 0.5587 |
+| bytes_only | 0.6636 | 0.5973 |
+
+hits_only now wins on hit_rate (0.735 > 0.664) and bytes_only wins on
+byte_hit_rate (0.597 > 0.559) -- exactly backwards before (Finding 20.4:
+hits_only's hit rate, 0.378, was *below* bytes_only's, 0.579). Accept rate
+no longer collapses either: uncalibrated hits_only goes 64.2% -> 48.2%
+(mild decline, not a crash to 0%); calibrated goes 12.2% -> 9.2%; the
+`--adaptive` run goes 22.2% -> 30.4% (slightly *up*). Since the
+uncalibrated path's code is unchanged and still fixes the collapse, the
+retrained model itself -- not the calibration mechanism -- is the
+operative fix. Plausible mechanism, not directly measured: early stopping
+against cluster10 (badly mismatched distribution, Finding 4) likely
+produced an undertrained/unstable model whose predictions were especially
+sensitive to the live replay's self-selected feature distribution; early
+stopping against an in-domain cluster3 split converges to a materially
+different, more stable model. **The adaptive mechanism (Finding 23) is
+not needed for this fix and can be treated as a validated-but-unnecessary
+fallback**, not retired -- it did work when tested and may still matter
+for workloads where the leak-driven instability isn't the whole story.
+
+**cluster3's real-data RQ1 result reverses from negative to clearly
+positive (Finding 20.5 partially overturned).** `real_policy_evaluation.csv`:
+`learned[hits or balanced, ww=0]` now gets hit_rate 0.7107/0.7113 on
+cluster3 vs. the best tuned baseline (`frequency_4`) at 0.6449 -- a real,
+sizeable win (+10% relative), not a marginal one. Previously (same table,
+old model): best learned was 0.5940, losing to `frequency_4`.
+
+**AUC improved broadly, independent of the policy-level numbers above**
+(`real_label_auc_diagnostics.csv`, target-level, no preference weights
+involved): cluster3 hit-benefit AUC 0.5573 -> 0.6762 (nonzero 0.7733);
+cluster10 byte-benefit AUC 0.432 -> **0.970, without the byte-proxy** (the
+proxy used to be *required* to reach a similar number, Finding 20.3);
+cluster45 byte-benefit AUC 0.3691 (actively anti-correlated) -> 0.5968
+(roughly neutral, no longer backwards).
+
+**This also resolves Finding 16's open mechanism question, in the opposite
+direction than hoped.** Finding 16 flagged as unexplained that the (old,
+leaky) model got cluster10 hit-benefit AUC=0.9706 despite frequency's
+correlation sign flipping between clusters (cluster3 +0.10, cluster10
+-0.997). The retrained model's cluster10 hit-benefit AUC is now **0.0559**
+-- strongly anti-correlated, consistent with naively applying cluster3's
+weak positive frequency relationship to a cluster where the true
+relationship is strongly negative. The old 0.97 was very likely an
+artifact of the leak-induced undertrained model, not a genuine mechanism
+that needed tracing. Treat Finding 16's "unresolved tension" as resolved:
+there was no special mechanism, just a bad model.
+
+**New negative interaction: the byte-proxy now actively hurts cluster10**
+(`real_label_auc_diagnostics_byteproxy.csv`, `real_policy_evaluation_byteproxy.csv`).
+Since `ΔB̂ = ΔĤ x size` inherits the hit-benefit prediction's sign, and
+that sign is now badly anti-correlated on cluster10 (AUC 0.056), the proxy
+drags cluster10's byte-benefit AUC from 0.970 (the model's own, now-good
+byte head) down to 0.056, and collapses `learned[bytes, ww=0]` on
+cluster10 to the same degenerate "admit everything" pattern as `hits`
+(hit_rate 0.5001, `accepted_decision_rate=1.0`) instead of 0.115
+(worse hit rate, but not degenerate) without the proxy. **Reverses Finding
+20.3's conclusion for cluster10 specifically** -- the byte-proxy was a
+reasonable patch for the old model's broken byte head; now that the byte
+head itself is good, the proxy is actively counterproductive there.
+Recommendation (not yet applied -- flagging for a decision): drop the
+byte-proxy as a default for any cluster where the model's own byte-benefit
+AUC already exceeds the proxy's, rather than always preferring the proxy.
+
+**oracle-tau diagnostic (Finding 22.3) confirms the ranking-vs-threshold
+split cleanly on live numbers.** cluster10 bytes/ww=0: AUC=0.970 (excellent
+ranking) but `match_rate`=0.500 at threshold=0 (still miscalibrated) vs.
+`match_rate_oracle_tau`=0.887 at the per-cluster oracle threshold --
+confirms Finding 15.2's point was specifically about threshold choice, not
+ranking quality, now with a number attached instead of an inference.
+
+**What is still genuinely negative, not fixed by retraining -- do not
+overclaim:**
+1. **cluster10 still degenerates to "admit everything" for `hits`/`balanced`
+   preferences** (`accepted_decision_rate=1.0`, hit_rate exactly matches
+   `always_admit`). Only `bytes` (without proxy) escapes this, and it
+   underperforms `always_admit` (0.115 vs 0.500). `frequency_2..5` still
+   collapse to near-zero on this cluster (Finding 12/20.5's cluster10
+   heuristic-collapse story is unaffected by any of this session's fixes).
+2. **cluster45 is close but does not beat its best baseline.**
+   `learned[hits, ww=0]` = 0.4574 vs. `always_admit`/`frequency_1` = 0.4735
+   (always_admit happens to be the best baseline here). A real gap, just a
+   much smaller one than cluster3's.
+3. **cluster45's byte-benefit AUC improved but is still mediocre**
+   (0.5968 all-rows, 0.4942 nonzero-only -- close to random, not a clean
+   win like cluster10's 0.970).
+
+### Finding 25: Group 2 list revised in light of Finding 24, before starting work on it
+
+Group 2 (Finding 22) was written before the Group 1 fixes landed. Several
+of its items are now stale -- resolved, partially resolved, or reframed by
+Finding 24. Revising before starting, rather than working from the
+original list, per CLAUDE.md SS11 (don't let a decision record go stale
+silently).
+
+**Resolved, drop from the active list:**
+- Item 10 (mechanism behind cluster10's hit-benefit AUC): resolved by
+  Finding 24 -- the old 0.97 was a leak-induced artifact, not a mechanism.
+- Item 7 (cluster45 byte-benefit AUC below random): no longer below random
+  (0.597 all-rows now vs. 0.369 before) -- downgraded to item C below, a
+  different, milder question ("why still only middling," not "why
+  backwards").
+
+**Reframed, narrower than before:**
+- Item 5 (no learned config beats tuned baselines, any cluster): **cluster3
+  now clearly wins** (Finding 24). The real open question is cluster10 and
+  cluster45 specifically, not "real data" generally -- see A and B below.
+- Item 6 (byte-benefit doesn't transfer): **cluster10's byte-benefit now
+  transfers very well** (AUC 0.970, without the proxy). cluster45 is the
+  real remaining case -- see C below.
+- Item 8 (in-sample AUC capped at ~0.55-0.65): the retrained model's
+  in-sample AUC is now ~0.68-0.77 (Finding 24) -- materially better, no
+  longer obviously capped by the zero-label rate alone. Not fully resolved
+  (0.77 nonzero is good but not excellent) but no longer the same question.
+
+**Still open, genuinely unexplained -- this is the active Group 2 list
+going forward:**
+
+A. **cluster10 degenerates to "admit everything" for `hits`/`balanced`
+   preferences specifically** (`accepted_decision_rate=1.0`, exactly
+   matching `always_admit`'s hit rate). Only `bytes` (without the proxy)
+   escapes this, and it underperforms `always_admit` outright (0.115 vs.
+   0.500). Why does the decision layer saturate to all-admit for some
+   preferences on this cluster but not others, and not on cluster3/45?
+B. **cluster45 is close but still loses to its best baseline**
+   (`learned[hits,ww=0]`=0.4574 vs. `always_admit`=0.4735, a ~3.5%
+   relative gap). Worth understanding what's different about cluster45
+   that keeps it from cluster3's clean win -- is it churn, size diversity,
+   the horizon mismatch (Finding 21.C), or something else?
+C. **cluster45's byte-benefit AUC is still only middling** (0.597 all-rows,
+   0.494 nonzero-only -- close to random). Why does cluster45's byte
+   relationship stay weak when cluster10's improved so dramatically with
+   the same retraining fix?
+D. **Byte-proxy decision**: now actively harmful for cluster10 (inherits
+   the still-bad hit-benefit sign there), roughly neutral for cluster45,
+   mixed for cluster3. Needs a per-cluster or per-AUC-comparison decision
+   rule rather than a blanket default -- an engineering decision informed
+   by B/C's mechanism, not purely a code fix.
+E. **Churn generalization fails (synthetic pipeline, Finding 21.B)** --
+   unaffected by any Group 1 fix (separate model/pipeline from the
+   real-data one). A tuned heuristic beats the frozen predictor once the
+   workload churns in a way the model never saw in training. Still fully
+   open.
+
+**Deliberately still deferred, lowest priority (unchanged from Finding
+22):** pooling multiple training clusters for a real RQ1/RQ3 generalization
+claim; cluster3's off-by-one completeness label (believed harmless).
+
+### Finding 26: feature-normalization mismatch is a concrete, quantified mechanism behind A/C -- found locally, no model needed
+
+Starting Group 2 (items A/B/C). Before proposing diagnostics, checked
+whether the raw feature *distributions* (not just the correlation
+coefficients already in `real_feature_correlations.csv`) explain anything,
+using only the label CSVs already in the repo (numpy + `csv`, no torch).
+
+**Mechanism for A, cluster10's hit-benefit AUC=0.056 (Finding 24):
+`historical_frequency` is compressed to a 0.0012-wide sliver by cluster3's
+normalization.** cluster10's entire frequency range is {0, 1, 2} (median
+0) -- a direct consequence of Finding 2's ~2 requests/object. Bucketing
+`net_hit_benefit` by frequency shows why this is catastrophic for a
+cluster3-trained model:
+
+| cluster | freq bucket | mean(net_hit_benefit) |
+|---|---|---:|
+| cluster10 | freq=0 (first sighting) | **+1.000** |
+| cluster10 | freq=1 (second sighting) | **+0.001** |
+| cluster3 | freq in [0,3] | +0.137 |
+| cluster3 | freq in [3,21] | -0.067 |
+| cluster3 | freq in [256,20489] | +0.303 |
+
+cluster10's true relationship is a sharp step right at the bottom of the
+range (admitting on first sight nets ~1 guaranteed hit later, since there
+is rarely a 3rd visit left to capture; admitting on 2nd+ sight nets
+nothing). cluster3's relationship is a complex, non-monotonic (roughly
+U-shaped) curve spanning a frequency range to 20,489 -- the overall weak
+`+0.099` correlation (Finding 16) was always an average over this
+U-shape, not a clean linear signal.
+
+Applying cluster3's own feature-normalization stats
+(mean=287.19, std=871.25, computed directly from the label CSV) to
+cluster10's three possible values:
+
+| raw freq | z-score |
+|---:|---:|
+| 0 | -0.32963 |
+| 1 | -0.32848 |
+| 2 | -0.32733 |
+
+Three values 0.0012 apart, against a training range of **23.19** z-score
+units. **The model is not learning the wrong sign on cluster10 -- it is
+structurally unable to resolve the one feature that would separate
+"first sighting" (label ~+1) from "already seen" (label ~0), because
+cluster3's normalization crushes it to a sliver far smaller than any
+plausible local curvature of a smoothly-trained ReLU net.** This is a
+normalization/feature-engineering problem, not necessarily a model
+capacity or training problem.
+
+**cluster10 also has two literally-zero-variance features: `eviction_victim_bytes`
+and `eviction_victim_frequency` are exactly 0.0 for 100% of its 499,487
+rows** (mean=std=0.0 exactly -- this is also why `real_feature_correlations.csv`
+left those cells blank, undefined Pearson correlation). Root cause:
+`cache_occupancy_ratio` on cluster10 averages **2.8%** (vs. cluster3's
+96.2%, cluster45's 97.9%) -- the cache essentially never fills during
+label generation (consistent with Finding 11's `FrequencyThreshold(3)`
+getting exactly 0% hit rate there: almost nothing reaches the admit
+threshold, so there is rarely eviction pressure to generate a nonzero
+victim). Two full input dimensions carry zero signal on this cluster, and
+`cache_occupancy_ratio` itself lands at z ~= -11.8 relative to cluster3's
+distribution -- a massive, genuinely out-of-distribution excursion, not
+just a compressed range.
+
+**`object_size` is the one feature that *doesn't* collapse as badly.**
+z-range on cluster10 is [-0.35, 10.37] (vs. cluster3's own training range
+of [-0.39, 17.24]) -- compressed, but same order of magnitude, thanks to
+cluster10's rare large outliers (Finding 4: ~2 of every 10 unique objects
+are ~3,200-3,300 bytes against a ~22-byte bulk). This is a plausible
+reason **byte-benefit** (which should lean on size) transfers far better
+(AUC 0.970) than **hit-benefit** (which should lean on frequency, now
+unresolvable) on the same cluster -- not yet confirmed against the
+model's actual learned weights, see Diagnostic 2 below.
+
+**cluster45 shows the same mechanism, weaker.** Its frequency range (0 to
+2,606, median 0) is wider than cluster10's but still far narrower than
+cluster3's training range (0 to 20,489) -- partial compression, not total.
+Its `object_size` z-range is actually *more* compressed than cluster10's
+([-0.41, 2.98] vs. cluster10's [-0.35, 10.37]) -- cluster45's sizes are
+more uniformly "modest" with no large-outlier tail to stretch the range,
+unlike cluster10's bimodal (tiny-bulk + rare-huge) distribution. Eviction
+pressure is real but milder than cluster3's (`eviction_victim_bytes`
+zero_frac 61% vs. cluster3's 52%, cache_occupancy 97.9% vs. 96.2% -- close
+to cluster3, not degenerate like cluster10). This is consistent with
+cluster45's AUCs being bad-but-not-backwards (hits 0.675, bytes 0.597)
+rather than cluster10's extremes (0.056 and 0.970) -- a graded version of
+the same mismatch, not a qualitatively different problem.
+
+**This reframes B's "why does cluster45 lose by a small margin" question
+as likely the same mechanism as A, just milder** -- worth testing directly
+rather than assuming a different cause.
+
+**Proposed diagnostics going forward (none run yet -- discuss with user
+before running):**
+
+1. **Model weight/sensitivity inspection (needs Great Lakes/torch, cheap).**
+   Extract the exact feature_mean/feature_std from the checkpoint (this
+   session approximated cluster3's stats from the label CSV directly,
+   which should be close but is not exactly the 85% training split) and
+   compute per-feature sensitivity (e.g. mean |d(output)/d(input_j)|,
+   closed-form for a 1-hidden-layer ReLU net, no autograd needed) for
+   each output head. Confirms or refutes "the model leans on object_size
+   for byte-benefit and frequency for hit-benefit" directly from the
+   learned weights, instead of inferring it from correlations alone.
+2. **Per-cluster oracle-calibrated threshold through the *end-to-end
+   policy* evaluator (needs Great Lakes/torch).** `evaluate_real_policies.py`
+   currently always uses `utility_threshold=0.0` -- it has never tried a
+   calibrated threshold the way `evaluate_objective_switch.py` now does.
+   Running cluster10/cluster45 with their own label-implied
+   `target_admit_rate` (same mechanism already built for Finding 23/24)
+   would directly answer: how much of B's hit-rate gap is a threshold
+   choice we simply haven't tried yet, vs. a genuine ranking failure like
+   cluster10's hits (already known to be AUC=0.056, so calibration can't
+   fix that one -- Diagnostic 3 below already shows this) vs. cluster45's
+   (AUC=0.675, decent ranking, real headroom per the oracle-tau numbers
+   already in `real_decision_evaluation.csv`).
+3. **Already answerable from existing data, no new run needed:** combine
+   Finding 24's AUC numbers with the oracle-tau columns already in
+   `real_decision_evaluation.csv` to classify A vs. B as "ranking problem"
+   vs. "threshold problem" right now: cluster10 hits
+   (AUC=0.056, `match_rate_oracle_tau`=0.163 -- still bad even at the best
+   possible threshold, a genuine ranking failure) vs. cluster45 hits
+   (AUC=0.675, `match_rate_oracle_tau`=0.680 -- real headroom, a threshold
+   problem more than a ranking one). This alone suggests Diagnostic 2 is
+   likely to help cluster45 and not cluster10.
+4. **Extend Diagnostic 1's bucketed-mean analysis to `object_size` x
+   `net_byte_hit_benefit`, same method, to ground C with the same rigor
+   as A** -- not yet done, straightforward to run locally (no torch) if
+   useful before committing Great Lakes time to Diagnostic 1/2.
+
+### Finding 27: Diagnostics 1 and 4 run locally; Diagnostics 2 and 3 implemented, awaiting a Great Lakes run
+
+**Diagnostic #1 (classify every cluster/preference as a ranking problem vs.
+a threshold problem), run locally against `real_decision_evaluation.csv`:**
+
+| cluster | preference | AUC | match_rate (tau=0) | match_rate (oracle tau) | verdict |
+|---|---|---:|---:|---:|---|
+| cluster3 | hits | 0.676 | 0.331 | 0.684 | threshold |
+| cluster3 | bytes | 0.689 | 0.317 | 0.680 | threshold |
+| cluster3 | balanced | 0.690 | 0.339 | 0.684 | threshold |
+| cluster10 | hits | **0.056** | 0.500 | 0.163 | **ranking** |
+| cluster10 | bytes | 0.970 | 0.500 | 0.887 | threshold |
+| cluster10 | balanced | 0.507 | 0.500 | 0.521 | ranking (AUC~random) |
+| cluster45 | hits | 0.675 | 0.348 | 0.680 | threshold |
+| cluster45 | bytes | 0.597 | 0.301 | 0.588 | threshold |
+| cluster45 | balanced | 0.677 | 0.350 | 0.684 | threshold |
+
+**Surprise, not previously stated this plainly: `utility_threshold=0.0` is
+a bad default almost everywhere, including in-sample on cluster3** (raw
+match_rate ~0.32-0.35 vs. ~0.68-0.88 at the oracle threshold, for every
+row except cluster10's hits/balanced). Only cluster10 `hits` and
+`balanced` are genuine ranking failures that no threshold can fix (AUC at
+or below random) -- matching Finding 26's frequency-crush mechanism
+exactly, since both preferences weight hit-benefit $\geq$ 0.5. cluster10
+`bytes` (weight=0 on hit-benefit) escapes this and is purely a threshold
+problem, consistent with object_size (not frequency) driving it. This
+means most of what looked like model/transfer mediocrity across the board
+may really be "we only ever evaluated at the wrong operating point" --
+Diagnostic #2 below tests this directly at the end-to-end policy level,
+not just the decision-metric level.
+
+**Diagnostic #4 (bucketed `object_size` vs. `net_byte_hit_benefit`, same
+method as Finding 26's frequency analysis), run locally:**
+
+| cluster | pattern |
+|---|---|
+| cluster3 | clean, monotonic: mean byte-benefit rises from +1.4 (size~19) to +18.6 (size~338) |
+| cluster10 | **99.999% of rows sit at exactly size=22** (median=size); the "signal" is carried entirely by a handful of rare ~3,200-3,300-byte outliers |
+| cluster45 | clean, monotonic, same shape as cluster3: +4.9 (size~10) to +35.4 (size~140) |
+
+cluster45's true size-benefit relationship is just as clean as cluster3's
+-- if anything a *better*-behaved transfer case than cluster10's, which
+only looks good on byte-benefit AUC because ranking a tiny number of
+extreme outliers above a near-uniform bulk is a numerically easy task
+(large separation, almost no continuous variation to get wrong), not
+because the model is doing fine-grained generalization. This reframes
+cluster10's 0.970 byte AUC: likely an easy-outlier-ranking success, not
+proof the byte-benefit relationship "transfers well" in the harder,
+continuous sense that would matter on a workload without such a skewed
+size distribution. **Open question for C, not yet resolved:** if
+cluster45's size relationship is this clean, why is its byte AUC only
+0.597/0.494 (near-random, worse than cluster10's)? Candidate explanation,
+not yet confirmed: cluster45's actual `object_size` range sits further
+inside cluster3's dense training region (z-range [-0.41, 2.98], Finding
+26) than cluster10's rare large outliers do (z-range [-0.35, 10.37]) --
+Diagnostic #2/#3 below should help distinguish "noise from other factors"
+vs. "normalization/range" as the explanation.
+
+**Diagnostic #2 implemented, not yet run (needs Great Lakes/torch).**
+`scripts/evaluate_real_policies.py` has always used `utility_threshold=0.0`
+for every cluster -- added `--calibrate`, which computes a per-cluster
+oracle threshold from that cluster's own label CSV (reusing
+`calibrate_utility_threshold`, the same mechanism behind Finding 23/24's
+`--adaptive` and `evaluate_decisions.py`'s `oracle_tau` column). Explicitly
+a diagnostic upper bound, not a deployable no-retrain procedure. New
+`oracle_taus_for_cluster()` helper; `CLUSTERS` now carries each cluster's
+own label-CSV path (`labels` key) instead of always using cluster3's.
+
+**Diagnostic #3 implemented, not yet run (needs Great Lakes/torch).** New
+`scripts/analyze_model_sensitivity.py`: closed-form per-feature Jacobian
+(`d(output)/d(x_norm)` for a Linear-ReLU-Linear net, exact, no autograd)
+using `NumpyMLP`'s already-extracted weights. Reports, per cluster x
+feature x output head: mean |sensitivity| in normalized units, the actual
+normalized-feature range that cluster's rows occupy, and
+`effective_output_swing = sensitivity x range` -- a first-order estimate
+of how much that feature can actually move the model's output on that
+cluster's real data. Directly tests whether the model leans on
+`historical_frequency` for hit-benefit and `object_size` for byte-benefit,
+as the correlation/bucket analyses (Findings 26, 27) suggest but don't
+prove from the model's own weights.
+
+**Great Lakes run plan:**
+
+```
+sbatch slurm/p0_evaluate_real_policies.sbatch   # now also runs --calibrate
+sbatch slurm/analyze_model_sensitivity.sbatch   # new, independent, cheap
+```
+
+Both are independent of each other and of anything still running; neither
+needs retraining or touches the model checkpoint.
+
 ## Open questions / next steps
 
-- **Switch-collapse (Finding 20.4) -- diagnosed, attempted fix written,
-  AWAITING a Great Lakes run to confirm it actually works (Finding 23).**
-  Confirmed (directly from the label CSV, no model needed) that true labels
-  do not drift across the replay window -- ruling out "cache saturation /
-  the data dries up" and pointing at a live, self-selected feature-
-  distribution-shift artifact instead. `--adaptive` on
-  `evaluate_objective_switch.py` recalibrates the threshold periodically
-  against the replay's own recent utility distribution. Not yet run against
-  the real model/trace -- do not describe this as fixed until
-  `real_objective_switch_adaptive.csv` is reviewed. Note Finding 21.B:
-  churn/val results show the decision layer degrades *smoothly* under both
-  write-weight changes and a distribution shift it wasn't trained for -- the
-  switch-collapse pathology is specifically a within-replay, single-
-  objective drift problem, not a general trait of the decision layer.
+- ~~Switch-collapse (Finding 20.4)~~ -- **RESOLVED as a side effect of
+  fixing the cluster10 validation leak (Finding 24)**; the retrained model
+  no longer collapses even with the original fixed-threshold calibration,
+  or with no calibration at all. The `--adaptive` mechanism (Finding 23)
+  works but was not the operative fix; keep it as a tested fallback, not
+  required reading for the main report claim.
+- ~~Trace what the model is actually keying on to get cluster10's
+  hit-benefit AUC right (Finding 16)~~ -- **RESOLVED (Finding 24):** the
+  old 0.97 AUC was an artifact of the leak-induced undertrained model. The
+  retrained model gets cluster10 hit-benefit AUC=0.056 (strongly
+  anti-correlated), consistent with naively applying cluster3's weak
+  positive frequency relationship to a cluster where it is strongly
+  negative -- no special mechanism, just a bad model.
+- **New (Finding 24): byte-proxy now hurts cluster10 instead of helping
+  it**, since the model's own byte-benefit head improved past the proxy's
+  quality there. Needs an explicit decision before the report: drop the
+  proxy as a blanket default and instead pick proxy-vs-own-head per cluster
+  by whichever has the better AUC, or disclose the reversal plainly. Not
+  yet decided.
 - **New, report-ready limitation (Finding 21.C): per-cluster horizon
   mismatch is not just a cluster10 quirk.** cluster45 has the same 0.0%
   within-horizon rate as cluster10; only cluster3 (the training cluster)
