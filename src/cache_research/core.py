@@ -81,7 +81,11 @@ class FeatureTracker:
         # Bring stored decayed mass forward to the previous length, then add
         # the current occurrence at the new length: D' = decay * D_at_len + 1.
         brought = old * (self.decay ** (self.length - old_at)) if self.length else 0.0
-        self.decayed_value[key] = self.decay * brought + 1.0
+        # Stored value is exact at length `new_length` (= self.length + 1), so
+        # this occurrence's own contribution is decay**(new_length - length) =
+        # decay**1 = decay, not 1.0 -- matches extract_features' convention of
+        # summing decay**(len(history) - position) over all occurrences.
+        self.decayed_value[key] = self.decay * brought + self.decay
         self.decayed_at[key] = new_length
 
         if key in self.counts:
