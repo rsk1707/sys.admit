@@ -1,0 +1,25 @@
+{
+  "mode": "synthetic",
+  "capacity": 5000,
+  "n_requests": 10000,
+  "n_objects": 1000,
+  "alpha": 1.2,
+  "seed": 42,
+  "churn_phases": 1,
+  "one_hit_fraction": 0.0,
+  "horizons": [
+    100,
+    500
+  ],
+  "eviction_age": {
+    "n_evictions": 2292,
+    "mean": 386.36605584642234,
+    "median": 307.0,
+    "p90": 555.0,
+    "p99": 1660.7900000000045,
+    "frac_evictions_after_horizon_100": 1.0,
+    "frac_evictions_within_horizon_100": 0.0,
+    "frac_evictions_after_horizon_500": 0.13612565445026178,
+    "frac_evictions_within_horizon_500": 0.8638743455497382
+  }
+}
