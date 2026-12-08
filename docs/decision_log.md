@@ -792,16 +792,166 @@ negative findings, not swept under the rug:**
 Full result CSVs/JSON under `results/real_trace/` (`real_label_auc_diagnostics*.csv`,
 `real_objective_switch*.csv`, `real_policy_evaluation*.csv`, `inference_cost.json`).
 
+### Finding 21: P1 results -- synthetic held-out generalization (positive), churn robustness (negative), and real eviction-horizon mismatch confirmed on cluster45 (extends Finding 6)
+
+**A. Synthetic held-out test split, positive RQ1 result.** `results/policies/test/`
+(54 test traces, never touched before this run). One frozen predictor,
+decision weights only varied (`write_weight` 0/0.25/0.5/1/2 x 3
+preferences), beats every tuned baseline (`frequency_1..5`, best 0.690;
+`always_admit` 0.686) on hit rate at `write_weight=0`: 0.741-0.761
+depending on preference, using 10-13x less write volume (write_ratio
+0.025-0.032 vs. 0.32). As `write_weight` increases, hit rate degrades
+smoothly and monotonically across all three preferences (0.76->0.73->0.70
+->0.60-0.63->0.47-0.52) -- no collapse. This directly contradicts nothing
+in Finding 20 (that was real data) but sharpens the asymmetry: the "one
+predictor, many objectives without retraining" claim **holds on synthetic
+held-out traces** but **does not hold on real traces** (Finding 20 item 5).
+Report both sides -- this is a genuine, reportable asymmetry, not a
+contradiction to resolve by picking one number.
+
+**B. Churn generalization, negative RQ3 result.** `results/policies/val_churn/`
+(frozen model/scales, trained on non-churn traces, evaluated on
+`churn_phases=5, one_hit_fraction=0.2` val traces it never saw). The
+synthetic edge from (A) shrinks and partly reverses: at `write_weight=0`,
+learned hit rate is 0.498-0.515 vs. `always_admit` 0.497 and
+`frequency_2`'s 0.527 -- a simple tuned heuristic now wins outright,
+which did not happen on the non-churn test split. Still no collapse
+(same smooth monotonic shape as A), so this is not the switch-collapse
+pathology below -- it is a genuine capability gap: a predictor built on
+stable-population statistics loses its edge under a churn distribution
+shift it never saw. Disclose as a real RQ3 negative finding.
+
+**C. Real eviction-horizon mismatch, now measured on cluster45 too --
+extends Finding 6.** `results/horizon/real_cluster{3,10,45}.json`, run at
+the actual production capacities used for real-trace label generation
+(12,673 / 55,068 / 96,548) with `horizon=500` (the value Finding 6 chose
+and label generation actually uses). Fraction of evictions landing inside
+that 500-request window:
+
+| cluster | role | mean eviction age | frac. within horizon=500 |
+|---|---|---:|---:|
+| cluster3 | training | 391 | 87.5% |
+| cluster10 | val / early-stop | 5,000 | 0.0% |
+| cluster45 | held-out | 3,412 | 0.0% |
+
+cluster10's 0.0% was already known (Finding 6, as a disclosed
+limitation); **cluster45's 0.0% is new** -- it was never measured before
+and has the identical undercapture problem, previously undocumented.
+Implication: every `ΔH`/`ΔB` label on cluster10 and cluster45 is computed
+from a counterfactual window that closes long before a real eviction
+would occur there, so those labels mostly measure "was this object
+re-requested within 500 steps," not an eviction-aware counterfactual --
+only cluster3's labels approximate the intended quantity. This bears
+directly on CLAUDE.md Section 4's "important methodological question"
+(horizon definition/approximation) and plausibly contributes to the
+byte/hit-benefit transfer asymmetries already reported in Findings 9, 16,
+and 20. Per CLAUDE.md Section 11, this needs an explicit decision, not a
+silent fix -- treat as a disclosed limitation for the report today, revisit
+per-cluster horizon calibration only if time allows after the freeze.
+
+### Finding 22: consolidated limitations list, compiled for a triage discussion (not a new experiment)
+
+User request: stop accumulating negative findings piecemeal and look at them
+together, then decide which to actually attempt to fix given remaining time
+before the 12/08 freeze, rather than only disclosing them. Pulled from every
+Finding above plus one newly-confirmed item (#10). Grouped by whether a code
+fix is realistically in scope today, not by which Finding it came from.
+
+**Group 1 -- mechanical/code issues, plausibly fixable today:**
+
+1. **Switch-collapse not actually fixed** (Finding 20.4). Threshold
+   calibration didn't stop hits-only from collapsing to a near-zero admit
+   rate within a single replay; the reviewer's "each setting should win on
+   its own objective" requirement still fails post-calibration.
+2. **`cluster10` is not a clean held-out cluster** (`train_real.py:115`,
+   confirmed just now, not previously logged as its own Finding). It is the
+   early-stopping validation set during training -- every "transfer" number
+   reported for cluster10 (Findings 9, 14, 15, 16, 20) reflects a model that
+   used cluster10 for model-selection decisions, not a genuinely unseen
+   cluster. Only cluster45 is clean in this respect.
+3. **Threshold calibration doesn't transfer across clusters** (Finding 15.2).
+   The model can rank cluster10 objects almost perfectly (AUC 0.9993 for
+   "balanced") while still predicting "admit" for up to 100% of them,
+   because the zero/calibrated threshold was fit on cluster3 and never
+   re-anchored per cluster. Related to #1 but distinct: #1 is collapse
+   *within* a replay, this is miscalibration *across* clusters.
+4. **Synthetic evaluator's `LearnedAdmission` still uses the O(n)
+   `extract_features()` scan** (root cause of today's P1 timeout), never
+   wired to the `FeatureTracker` the real-data scripts now use (Finding 20.1
+   fixed that path only). The O(1) replacement already exists and is unit
+   tested -- this is a wiring gap, not new design work.
+
+**Group 2 -- genuine negative/scientific findings. Per CLAUDE.md SS11
+("treat negative results as useful evidence... do not tune only to make the
+proposed method look good"), these should be investigated for understanding,
+not tuned away just to flip the number:**
+
+5. **No learned-policy configuration beats the best tuned baseline on real
+   data, on any cluster** (Finding 20.5) -- the core real-data RQ1 result is
+   currently negative. Worth understanding *why* (e.g. is #1-3 suppressing
+   it?) before accepting it as final, but not worth hand-tuning until it wins.
+6. **Byte-benefit prediction does not transfer across clusters**, and the
+   byte-proxy fix only rescues cluster10, not cluster45/cluster3 (Findings 9,
+   14, 16, 20.3). Traced to a cluster3-specific noisy relationship
+   (Finding 16) -- a data/training problem, not obviously a quick code fix.
+7. **cluster45 byte-benefit AUC is below random** (0.3691 all-rows, 0.3113
+   nonzero-only, Findings 15, 16) -- actively anti-correlated ranking, the
+   single worst number in the project.
+8. **Even in-sample decision AUC tops out at ~0.55-0.65** (Finding 15.3,
+   16) -- capped partly by the 50-62% zero-label rate (Finding 8, 12), partly
+   unexplained.
+9. **Churn generalization fails** (Finding 21.B) -- a tuned heuristic beats
+   the frozen predictor once the workload churns, a distribution shift the
+   model never saw in training.
+10. **Mechanism behind cluster10's high hit-benefit AUC is untraced**
+    (Finding 16, sharpened by Finding 20.2) -- frequency's correlation sign
+    flips between clusters, yet the model still ranks cluster10 well; not
+    fully explained by what's been checked so far.
+
+**Group 3 -- disclosed, likely not fixable before the freeze (compute- or
+scope-bound):**
+
+11. **Real eviction-horizon mismatch on cluster10 AND cluster45** (Finding 6,
+    21.C) -- `horizon=500` only matches cluster3's real eviction age; fixing
+    this means regenerating labels per-cluster with a different horizon,
+    which is a multi-hour Great Lakes job, not a today fix.
+12. **cluster10's near-uniform object sizes collapse OHR/BHR/write-cost into
+    one metric** (Finding 4, 8, 11) -- a property of the workload, not
+    something to fix in code; already handled by treating cluster45/cluster3
+    as the clusters that can show real objective divergence.
+13. **`extract_features()`'s window-bounding fix is scoped but not
+    implemented** for the real-data path either, beyond what `FeatureTracker`
+    already replaced (Finding 10/19/20.1) -- flagged as future work, needs a
+    decision on window size and label-semantics impact before touching code.
+14. Lower priority / already explicitly deferred: cluster3's off-by-one
+    completeness label (Finding 14, believed harmless); pooling multiple
+    training clusters for a real RQ1/RQ3 generalization claim (previously
+    deferred to "later in the week" -- **note: today, 12/08, is the freeze
+    date, so that window may no longer exist before the deadline**, worth
+    flagging explicitly rather than silently carrying the old plan forward).
+
 ## Open questions / next steps
 
-- **Fix the switch-collapse issue for real (Finding 20, item 4)** --
-  calibrating the threshold once on cluster3's aggregate label
-  distribution does not prevent the policy from progressively admitting
-  almost nothing as the replay proceeds within a single run. Possible
-  directions: recalibrate periodically within the replay rather than
-  once upfront, or investigate whether this is a cache-saturation effect
-  (few remaining objects clear a fixed bar) vs. a genuine threshold-drift
-  problem. Explicitly deferred by the user to revisit after P1.
+- **Fix the switch-collapse issue for real (Finding 20, item 4) -- P1 is
+  in, this is now the next item.** Calibrating the threshold once on
+  cluster3's aggregate label distribution does not prevent the policy
+  from progressively admitting almost nothing as the replay proceeds
+  within a single run. Possible directions: recalibrate periodically
+  within the replay rather than once upfront, or investigate whether this
+  is a cache-saturation effect (few remaining objects clear a fixed bar)
+  vs. a genuine threshold-drift problem. Note Finding 21.B: churn/val
+  results show the decision layer degrades *smoothly* under both
+  write-weight changes and a distribution shift it wasn't trained for --
+  the switch-collapse pathology is specifically a within-replay,
+  single-objective drift problem, not a general trait of the decision
+  layer, which narrows where to look.
+- **New, report-ready limitation (Finding 21.C): per-cluster horizon
+  mismatch is not just a cluster10 quirk.** cluster45 has the same 0.0%
+  within-horizon rate as cluster10; only cluster3 (the training cluster)
+  is well-matched at `horizon=500`. State this plainly in the final
+  report's limitations -- the real-data RQ1/RQ3 generalization numbers
+  are measured on labels whose intended semantics only hold for the
+  cluster the horizon was tuned against.
 - cluster3's completeness-label off-by-one (Finding 14) is believed
   harmless but unconfirmed -- would need the raw trace's total record
   count (not stored in the label CSV) to fully verify. Low priority given
