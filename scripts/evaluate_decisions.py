@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 from cache_research.learned import (
+    calibrate_utility_threshold,
     fit_real_scales,
     load_mlp_checkpoint,
     predict_consequences,
@@ -198,6 +199,18 @@ def main():
                 if nonzero_mask.any() else float("nan")
             )
             auc_all, auc_nz = auc_pair(u_pred, u_true)
+            # Oracle per-cluster threshold (Finding 22, item 3): match_rate at
+            # threshold=0 conflates "the ranking is bad" with "the threshold
+            # is wrong for this cluster" (Finding 15.2: cluster10 balanced
+            # ranks at AUC=0.9993 but admits ~100% at threshold=0). This is a
+            # diagnostic upper bound only -- it calibrates tau using this
+            # cluster's OWN true labels, which a deployed, non-retrained
+            # policy would not have. It isolates ranking quality from
+            # threshold choice; it is not a proposed deployment procedure.
+            oracle_tau = calibrate_utility_threshold(u_pred, u_true)
+            match_rate_oracle_tau = float(np.mean(
+                (u_pred > oracle_tau) == (u_true > 0)
+            ))
             record = dict(
                 cluster=cluster_name, preference=preference, write_weight=write_weight,
                 byte_proxy=args.byte_proxy, samples=len(df),
@@ -206,6 +219,9 @@ def main():
                 auc=auc_all, auc_nonzero=auc_nz,
                 true_admit_pct=100 * float(np.mean(u_true > 0)),
                 pred_admit_pct=100 * float(np.mean(u_pred > 0)),
+                oracle_tau=oracle_tau,
+                match_rate_oracle_tau=match_rate_oracle_tau,
+                pred_admit_pct_oracle_tau=100 * float(np.mean(u_pred > oracle_tau)),
             )
             records.append(record)
             print(
@@ -213,7 +229,9 @@ def main():
                 f"match={match_rate:.4f}/{match_rate_nonzero:.4f} "
                 f"auc={auc_all:.4f}/{auc_nz:.4f} "
                 f"true_admit={record['true_admit_pct']:.1f}% "
-                f"pred_admit={record['pred_admit_pct']:.1f}%",
+                f"pred_admit={record['pred_admit_pct']:.1f}% "
+                f"match@oracle_tau={match_rate_oracle_tau:.4f} "
+                f"pred_admit@oracle_tau={record['pred_admit_pct_oracle_tau']:.1f}%",
                 flush=True,
             )
 
