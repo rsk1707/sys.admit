@@ -1,0 +1,22 @@
+{
+  "mode": "real",
+  "capacity": 12673,
+  "trace": "/scratch/engin_root/engin1/srikrish/sys-admit/twitter_traces/sample100/cluster3.oracleGeneral.sample100.zst",
+  "max_records": 500000,
+  "n_requests": 500000,
+  "horizons": [
+    100,
+    500
+  ],
+  "eviction_age": {
+    "n_evictions": 130571,
+    "mean": 391.24063536313577,
+    "median": 281.0,
+    "p90": 571.0,
+    "p99": 2276.600000000006,
+    "frac_evictions_after_horizon_100": 0.9857625353256083,
+    "frac_evictions_within_horizon_100": 0.014237464674391711,
+    "frac_evictions_after_horizon_500": 0.12523454672170697,
+    "frac_evictions_within_horizon_500": 0.874765453278293
+  }
+}
