@@ -15,6 +15,7 @@ Run from the repository root:
 from __future__ import annotations
 
 import argparse
+import os
 from pathlib import Path
 
 import numpy as np
@@ -30,7 +31,10 @@ from cache_research.learned import (
 )
 from cache_research.real_trace import iter_requests
 
-TRACE_ROOT = Path("/scratch/engin_root/engin1/srikrish/sys-admit/twitter_traces/sample100")
+TRACE_ROOT = Path(os.environ.get(
+    "TWITTER_TRACE_ROOT",
+    "/scratch/engin_root/engin1/srikrish/sys-admit/twitter_traces/sample100",
+))
 CHECKPOINT_PATH = Path("models/mlp_real_multioutput_v1.pt")
 CLUSTER3_LABELS = Path("results/real_trace/cluster3_horizon500.csv")
 OUT_PATH = Path("results/real_trace/real_objective_switch.csv")
