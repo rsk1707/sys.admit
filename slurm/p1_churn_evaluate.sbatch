@@ -4,7 +4,7 @@
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=8G
-#SBATCH --time=00:30:00
+#SBATCH --time=01:30:00
 #SBATCH --account=dkoutra0
 #SBATCH --partition=standard
 #SBATCH --output=logs/p1_churn_eval_%j.out
