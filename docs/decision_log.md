@@ -1200,17 +1200,17 @@ puzzles:**
   outlier-vs-bulk ranking task -- not cluster45's harder, continuous one,
   even though cluster45's true relationship is if anything cleaner
   (Diagnostic #4).
-- **PINNED (Finding 29), not started -- resume after D/E:** training on a
-  second, size-diverse cluster would directly target B/C's shared root
-  cause (underfit size-sensitivity calibrated to cluster3 alone) --
-  reconnects the long-deferred "pool multiple training clusters" item
-  (Finding 22/25) with a concrete mechanism it didn't have before.
-  Explicitly deferred by the user: "it will probably need more label
-  generation work to be done" -- requires generating full counterfactual
-  labels for a second real cluster (the same multi-hour Great-Lakes-
-  walltime cost as Finding 7/13), not a quick follow-up. Needs an
-  explicit decision on which cluster before starting, given the 12/08
-  freeze-date pressure already on record.
+- ~~PINNED: pool multiple training clusters~~ -- **IN PROGRESS (Finding
+  31).** Decided with the user: pool cluster3+cluster45 now (no new label
+  generation needed, same-day feasible) rather than generate a fresh 4th
+  cluster (would preserve two held-out clusters for RQ3 but costs
+  hours-to-days per Finding 7). `scripts/train_real_pooled.py` and
+  `slurm/train_real_pooled.sbatch` written; **awaiting a Great Lakes run**
+  of `sbatch slurm/train_real_pooled.sbatch` before any results exist to
+  discuss. Trade-off tracked explicitly: cluster10 is now the sole
+  held-out cluster for RQ3 (down from two) -- restoring two held-out
+  clusters via a fresh cluster's labels remains a legitimate follow-up
+  if there's time after the freeze.
 ~~D. Byte-proxy decision~~ -- **DECIDED (Finding 29): do not recommend it.**
   Already defaults to off in every script; decision is to keep it that
   way and not suggest enabling it in the report, given it was a
@@ -1228,10 +1228,15 @@ puzzles:**
   a representation-reweighting failure (the model leans on long-run
   history, which churn makes less informative, and under-leans on
   recency, which churn makes more informative), not a range/sign problem.
-  **Awaiting a Great Lakes run** of the new
-  `scripts/analyze_synthetic_sensitivity.py` /
-  `slurm/analyze_synthetic_sensitivity.sbatch` to confirm this directly
-  from the model's own weights before calling E closed.
+  **CONFIRMED from the model's own weights (Finding 30):**
+  `historical_frequency` is the model's dominant feature by ~4.5x over
+  any other (sensitivity unchanged between train/churn-val, as expected
+  for a frozen model), but its effective range compresses ~2.5x under
+  churn (41.89 -> 16.78) while the compensating features
+  (`decayed_frequency`/`recent_frequency`) keep their full range but get
+  little weight. Same mechanism family as A, far milder severity --
+  explains why E degrades smoothly instead of collapsing. E is closed;
+  no further diagnostics planned unless new evidence surfaces.
 
 **Deliberately still deferred, lowest priority (unchanged from Finding
 22):** pooling multiple training clusters for a real RQ1/RQ3 generalization
@@ -1665,6 +1670,108 @@ sbatch slurm/analyze_synthetic_sensitivity.sbatch
 Independent of everything else currently queued; no raw trace
 regeneration, no retraining, ~10 min budget (should finish in well under
 a minute given the data sizes involved).
+
+### Finding 30: synthetic model sensitivity confirms E's mechanism directly from the weights -- a milder version of the same range-compression effect as A, which is why it degrades gracefully instead of collapsing
+
+`results/real_trace/synthetic_sensitivity.csv`, same closed-form-Jacobian
+method as Diagnostic #3 (Finding 27/28), now against the synthetic
+checkpoint:
+
+| dataset | target | top feature | sensitivity | x_norm_range | effective_swing |
+|---|---|---|---:|---:|---:|
+| train_nochurn | net_hit_benefit | historical_frequency | 0.733 | 41.89 | **30.69** |
+| val_churn | net_hit_benefit | historical_frequency | 0.761 | 16.78 | **12.77** |
+| train_nochurn | net_hit_benefit | decayed_frequency (2nd) | 0.209 | 32.13 | 6.71 |
+| val_churn | net_hit_benefit | decayed_frequency (2nd) | 0.206 | 32.13 | 6.63 |
+
+**`historical_frequency` is the model's overwhelmingly dominant feature**
+on this pipeline -- its effective swing (30.69) is ~4.5x the next-highest
+feature's (decayed_frequency, 6.71), for both targets, on the data it was
+trained on. This is a sensible thing to learn: in the non-churn synthetic
+pipeline, popularity is stationary throughout a trace, so accumulated
+history is a strong, reliable signal.
+
+**The model's learned *sensitivity* to each feature barely changes
+between train and churn-val** (0.733 -> 0.761 for `historical_frequency`,
+as expected -- it is a frozen model applying the same function to both).
+**What changes is the feature's own range**: `historical_frequency`'s
+compresses from 41.89 to 16.78 (2.5x) under churn, while
+`decayed_frequency`'s and `recent_frequency`'s stay essentially unchanged
+(32.13 -> 32.13, 26.61 -> 26.61). Combined effect: the model's single most
+heavily-weighted feature loses more than half its effective ability to
+move the output under churn (swing 30.69 -> 12.77), while the features
+that could compensate (`decayed_frequency`/`recent_frequency`, whose true
+correlation with `net_hit_benefit` Finding 29 showed actually *strengthens*
+under churn) remain available at full range but get comparatively little
+weight from a model that never had reason to lean on them during
+training.
+
+**This is the same mechanism family as A (Finding 26/28: a dominant
+feature's effective range shrinks under distribution shift), just far
+milder.** cluster10's `historical_frequency` range collapsed ~19,000x
+(23.19 -> 0.0012) under the real-data shift, inverting its effective
+ranking entirely (AUC 0.056). Here the compression is only ~2.5x (41.89 ->
+16.78) -- degrading, not inverting, the model's primary signal. This
+directly explains why E degrades *smoothly* (Finding 21.B: a tuned
+heuristic wins, but by a modest margin, with no collapse) while A fails
+catastrophically (degenerate admit-everything/reject-everything) -- not
+two different kinds of robustness, but the same range-compression
+mechanism at two very different severities.
+
+**E is now closed with the same level of confidence as A/B/C**: diagnosed
+from raw-feature correlations and ranges (Finding 29, no torch needed),
+then confirmed directly from the model's own learned weights (this
+Finding, Great Lakes). No further diagnostics planned for E unless new
+evidence surfaces.
+
+### Finding 31: pooled-training experiment implemented -- cluster3+cluster45 pooled, cluster10 the sole remaining held-out cluster, awaiting a Great Lakes run
+
+Picked the pinned pooled-training item back up (Finding 29). Explicit
+decision with the user (via a direct trade-off question, not assumed):
+**pool cluster3+cluster45 now** (no new label generation -- both already
+fully labeled) **rather than generate a fresh 4th cluster's labels**
+(would preserve two held-out clusters for RQ3 but costs hours-to-days per
+Finding 7, not realistic before the 12/08 freeze). Tracked explicitly:
+this narrows RQ3's evidence base from two held-out clusters to one
+(cluster10) -- a real, disclosed trade-off, not a silent one. Generating
+a fresh cluster to restore two-held-out-cluster evidence remains a
+legitimate follow-up if there's time after the freeze.
+
+**`scripts/train_real_pooled.py` (new)**: mirrors `train_real.py` exactly
+(architecture, hyperparameters, feature exclusions, the Finding 22 item 2
+validation-split-from-training-data discipline) except: trains on
+cluster3+cluster45 concatenated (`_source_cluster` tag column added for
+diagnostic printing, dropped before use as a feature), carves the 15%
+validation split from the *pooled* 458k rows (not stratified by source
+cluster -- unnecessary at this scale, both clusters appear in both splits
+with overwhelming probability), and only holds out cluster10.
+Deliberately still excludes `cache_capacity` even though pooling two
+different capacities (12673, 96548) would give it real variance -- to
+isolate "does more diverse training data help" from "does adding a
+capacity feature help" as two separate questions, not conflated in one
+experiment. Writes to a **separate checkpoint**
+(`models/mlp_real_multioutput_pooled_v1.pt`), so Finding 24's
+single-cluster baseline stays intact and directly comparable via
+`--checkpoint` on the existing evaluation scripts (no changes needed
+there).
+
+**Great Lakes run plan:**
+
+```
+sbatch slurm/train_real_pooled.sbatch
+```
+
+Runs training, then the same two evaluations Finding 24 used for the
+baseline model (`evaluate_decisions.py`, `evaluate_real_policies.py`),
+pointed at the pooled checkpoint, writing to `*_pooled.csv` paths that
+don't clobber the baseline's results. Pull back
+`results/real_trace/real_decision_evaluation_pooled.csv`,
+`real_label_auc_diagnostics_pooled.csv`, and
+`real_policy_evaluation_pooled.csv` for comparison against Finding 24's
+numbers -- particularly cluster10's byte/hit AUC and hit rate, and
+cluster45's own in-sample fit (no longer a transfer test, but useful to
+confirm the model actually learned the stronger size-byte relationship
+it was pooled in for).
 
 ## Open questions / next steps
 
