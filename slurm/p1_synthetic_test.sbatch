@@ -25,8 +25,10 @@ export PYTHONUNBUFFERED=1
 # diagnostic (synthetic side) was already run locally with just NumPy and its
 # results are already under results/horizon/.
 #
-# NOTE: unlike the real-data scripts, this one is NOT wired to the new O(1)
-# FeatureTracker -- it still full-history-scans per learned-policy replay (15
-# configs/trace: 5 write weights x 3 preferences). Measured ~1.1 min/trace on
-# a prior timed-out run (27/54 traces in 30 min); 2h budgeted with margin.
+# Previously timed out at the default 30min walltime (27/54 traces) because
+# this script's LearnedAdmission class duplicated the old O(n)
+# extract_features() scan instead of using the O(1) FeatureTracker the
+# real-data scripts already use (Finding 22, item 4). Now wired to the same
+# cache_research.learned.LearnedAdmissionPolicy; 2h budget left in place as
+# margin rather than re-tuned down against the fix.
 python scripts/evaluate_policies.py --split test

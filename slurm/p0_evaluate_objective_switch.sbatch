@@ -26,3 +26,9 @@ python scripts/evaluate_objective_switch.py \
 
 python scripts/evaluate_objective_switch.py --no-calibrate \
     --out results/real_trace/real_objective_switch_uncalibrated.csv
+
+# Attempted fix for the switch-collapse negative finding (Finding 20.4):
+# recalibrate the threshold periodically against the replay's own recent
+# utility distribution instead of fixing it once offline (Finding 22.1).
+python scripts/evaluate_objective_switch.py --adaptive \
+    --out results/real_trace/real_objective_switch_adaptive.csv

@@ -11,7 +11,6 @@ import argparse
 import itertools
 import json
 import re
-import time
 from pathlib import Path
 
 import numpy as np
@@ -24,10 +23,10 @@ from cache_research.core import (
     LRUCache,
     Metrics,
     always_admit,
-    extract_features,
     size_threshold,
     step,
 )
+from cache_research.learned import LearnedAdmissionPolicy as LearnedAdmission
 from cache_research.synthetic import generate_zipf_trace
 
 
@@ -75,115 +74,15 @@ def load_model(path):
     return model, checkpoint
 
 
-class LearnedAdmission:
-    """Frozen MLP admission policy with configurable objective weights."""
-
-    def __init__(
-        self,
-        model,
-        checkpoint,
-        scales,
-        hit_weight,
-        byte_weight,
-        write_weight,
-    ):
-        self.model = model
-
-        self.features = checkpoint["feature_names"]
-
-        self.mean = np.asarray(
-            checkpoint["mean"],
-            dtype=np.float32,
-        )
-        self.std = np.asarray(
-            checkpoint["std"],
-            dtype=np.float32,
-        )
-
-        self.target_mean = np.asarray(
-            checkpoint["target_mean"],
-            dtype=np.float32,
-        )
-        self.target_std = np.asarray(
-            checkpoint["target_std"],
-            dtype=np.float32,
-        )
-
-        self.scales = scales
-
-        self.hit_weight = hit_weight
-        self.byte_weight = byte_weight
-        self.write_weight = write_weight
-
-        self.history = []
-
-        self.decisions = 0
-        self.accepted = 0
-        self.inference_seconds = 0.0
-
-    def observe(self, request):
-        # step() calls observe() on every request, including hits.
-        self.history.append(request)
-
-    def __call__(self, cache, request):
-        self.decisions += 1
-
-        # The current request was already passed to observe().
-        # Exclude it from historical features.
-        features = extract_features(
-            cache,
-            request,
-            self.history[:-1],
-        ).as_dict()
-
-        x = np.array(
-            [features[name] for name in self.features],
-            dtype=np.float32,
-        )
-
-        x = torch.from_numpy(
-            (x - self.mean) / self.std
-        )
-
-        begin = time.perf_counter()
-
-        with torch.no_grad():
-            normalized = self.model(x).numpy()
-
-        self.inference_seconds += (
-            time.perf_counter() - begin
-        )
-
-        # Recover original units before computing utility.
-        predicted = (
-            normalized * self.target_std
-            + self.target_mean
-        )
-
-        hit_benefit, byte_benefit = predicted
-
-        utility = (
-            self.hit_weight
-            * float(hit_benefit)
-            / self.scales["hits_rms"]
-
-            + self.byte_weight
-            * float(byte_benefit)
-            / self.scales["bytes_rms"]
-
-            - self.write_weight
-            * request.size
-            / self.scales["write_mean_size"]
-        )
-
-        decision = bool(
-            utility > 0
-            and request.size <= cache.capacity
-        )
-
-        self.accepted += decision
-
-        return decision
+# LearnedAdmission == cache_research.learned.LearnedAdmissionPolicy (aliased
+# on import above). This used to be a local class that called
+# extract_features() -- an O(n) full-history scan -- on every cache miss;
+# that duplicate path was never updated when the real-trace scripts moved to
+# the O(1) FeatureTracker (decision_log.md Finding 20.1), which is why this
+# script's learned-policy sweep was ~1.1 min/trace and timed out at the
+# default Slurm walltime (Finding 22, item 4). The shared class already
+# implements the pending-request buffering step()'s observe-then-call
+# ordering needs for a tracker-based policy; no new logic required here.
 
 
 def parse_trace(path):

@@ -930,21 +930,134 @@ scope-bound):**
     date, so that window may no longer exist before the deadline**, worth
     flagging explicitly rather than silently carrying the old plan forward).
 
+### Finding 23: Group 1 fixes applied (Finding 22, items 1-4) -- code changed, NOT yet re-run on Great Lakes
+
+User direction: fix the mechanical/code issues before moving to the
+scientific negative findings, so later numbers can be trusted. All four
+Group 1 items from Finding 22 addressed in code this session; none of them
+have been re-run yet (no torch/real traces available in this environment --
+see the run plan below).
+
+**Item 2 (cluster10 validation leak) -- fixed in `scripts/train_real.py`.**
+Early stopping now uses a `VAL_FRACTION=0.15` held-out split carved out of
+cluster3's own rows (shuffled, `SEED=42`), not cluster10. `cluster10` and
+`cluster45` are both now `extra_check_dfs` -- genuinely unseen, no special
+case for either. `completeness_label()` is only computed once on the full
+cluster3 CSV now (a random row-subsample's max `trace_position` is not a
+meaningful completeness signal -- would have mislabeled whichever split
+happened to not contain the trace's last row). **Requires retraining**
+(`models/mlp_real_multioutput_v1.pt` must be regenerated) -- every
+downstream script that loads this checkpoint needs re-running afterward.
+
+**Item 4 (synthetic evaluator's O(n) scan) -- fixed in `scripts/evaluate_policies.py`.**
+Replaced the local `LearnedAdmission` class (the one that called
+`extract_features()` on the full history every miss, root cause of the
+P1 timeout) with `cache_research.learned.LearnedAdmissionPolicy` (aliased
+on import) -- the same O(1) `FeatureTracker`-based class the real-data
+scripts already use and that is covered by `tests/test_feature_tracker.py`.
+`FeatureTracker` is verified equivalent to `extract_features()` on the same
+prefix (that is the whole point of the regression test), so **Finding 21's
+A/B numbers, generated under the old slow-but-correct code, are not
+invalidated by this change** -- this is a performance/robustness fix for
+future reruns (sweeps, ablations), not a correctness fix to those specific
+numbers. `self.inference_seconds`/`model_forward_seconds` is no longer
+tracked by this path (shared class doesn't time itself); acceptable since
+Finding 19/20.1 already cover inference cost in detail elsewhere. Unused
+`extract_features`/`time` imports removed.
+
+**Item 3 (threshold doesn't transfer across clusters) -- diagnostic added
+to `scripts/evaluate_decisions.py`.** Added an oracle-per-cluster-calibrated
+threshold (`calibrate_utility_threshold` applied to *that cluster's own*
+true labels) alongside the existing threshold=0 numbers, reported as
+`oracle_tau`, `match_rate_oracle_tau`, `pred_admit_pct_oracle_tau`.
+Explicitly labeled a diagnostic upper bound, not a deployment procedure --
+a real deployment without retraining would not have a held-out cluster's
+own true labels to calibrate against. This isolates ranking quality
+(AUC, already computed) from threshold choice (the actual culprit behind
+Finding 15.2's "cluster10 balanced ranks at AUC=0.9993 but admits ~100% of
+objects at threshold=0").
+
+**Item 1 (switch-collapse) -- root cause narrowed, an attempted fix added,
+not yet validated.** Before writing any fix, checked locally (numpy + the
+label CSV already present in the repo, no torch needed) whether the true
+label distribution itself drifts across the 15,000-request replay window
+used by `evaluate_objective_switch.py`:
+
+| segment | n | pos% (admit-helps) |
+|---|---:|---:|
+| full cluster3 (0-~500k) | 133,153 | 29.62% |
+| replay window, 1st half (pos 0-7,500) | 2,817 | 30.21% |
+| replay window, 2nd half (pos 7,500-15,000) | 2,511 | 27.44% |
+
+**The true label rate barely moves (30.2% -> 27.4%) while the observed
+accept rate collapses 80x (3.3% -> 0.04%, calibrated run, Finding 20.4).**
+This rules out "the trace itself dries up" and confirms the collapse is a
+live, self-selected feature-distribution-shift artifact: calibrating tau
+once on the full 500k-row offline aggregate (generated under the
+`FrequencyThreshold(3)` continuation policy's own cache/admission
+trajectory) does not track the utility distribution the model actually
+sees once `LearnedAdmissionPolicy` is driving its own cache from empty --
+once an object is admitted it stops appearing as a miss, so the live miss
+stream increasingly over-represents whatever the model already scores
+lower, compounding within a single run.
+
+Added opt-in adaptive recalibration to `cache_research.learned.LearnedAdmissionPolicy`
+(`target_admit_rate`, `recalibrate_every`, `recalibrate_window`, default
+disabled so every existing caller/number is unaffected): every
+`recalibrate_every` decisions, set `utility_threshold` to the quantile of
+the last `recalibrate_window` *predicted* utilities that would admit
+`target_admit_rate` of them. `target_admit_rate` is the offline aggregate's
+own `mean(u_true > 0)` -- a training-cluster statistic, not a per-decision
+oracle label, so this stays consistent with "no retraining, decision-layer
+parameter only." `set_weights()` clears the recalibration window so a
+mid-replay objective switch doesn't recalibrate against stale pre-switch
+utilities. Wired into `evaluate_objective_switch.py` as `--adaptive`
+(writes to a separate `*_adaptive.csv`, does not overwrite the existing
+calibrated/uncalibrated results).
+
+**Status: this is a principled attempt grounded in the local diagnosis
+above, not a confirmed fix.** It directly targets the mechanism the data
+supports (distribution drift, not data drift) rather than guessing. Needs
+a real run against the real model/trace (Great Lakes) before claiming it
+works -- see the run plan below.
+
+**Great Lakes run plan, in dependency order (none of this has been run
+yet):**
+
+1. `sbatch slurm/train_real.sbatch` -- retrains the model with the
+   cluster10-leak fix. Must finish before anything below, since it
+   overwrites `models/mlp_real_multioutput_v1.pt`.
+2. `sbatch slurm/p0_evaluate_decisions.sbatch` -- now includes the oracle-tau
+   diagnostic columns; re-run needed both for the new model and the new
+   columns.
+3. `sbatch slurm/p0_evaluate_objective_switch.sbatch` -- now also runs
+   `--adaptive`; check whether `real_objective_switch_adaptive.csv`'s
+   hits-only 2nd-half `accepted_decision_rate` stays close to
+   `target_admit_rate` instead of collapsing.
+4. `sbatch slurm/p0_evaluate_real_policies.sbatch` -- uses the retrained
+   model; Finding 20.5's "no learned config beats tuned baselines" result
+   should be re-checked against the new model before accepting it as final.
+5. Re-run `sbatch slurm/p1_synthetic_test.sbatch` and the churn-val
+   evaluation only if a sanity check is wanted that the `FeatureTracker`
+   wiring fix (item 4) reproduces Finding 21's exact numbers faster --
+   not required for correctness, since the numbers shouldn't change.
+
 ## Open questions / next steps
 
-- **Fix the switch-collapse issue for real (Finding 20, item 4) -- P1 is
-  in, this is now the next item.** Calibrating the threshold once on
-  cluster3's aggregate label distribution does not prevent the policy
-  from progressively admitting almost nothing as the replay proceeds
-  within a single run. Possible directions: recalibrate periodically
-  within the replay rather than once upfront, or investigate whether this
-  is a cache-saturation effect (few remaining objects clear a fixed bar)
-  vs. a genuine threshold-drift problem. Note Finding 21.B: churn/val
-  results show the decision layer degrades *smoothly* under both
-  write-weight changes and a distribution shift it wasn't trained for --
-  the switch-collapse pathology is specifically a within-replay,
-  single-objective drift problem, not a general trait of the decision
-  layer, which narrows where to look.
+- **Switch-collapse (Finding 20.4) -- diagnosed, attempted fix written,
+  AWAITING a Great Lakes run to confirm it actually works (Finding 23).**
+  Confirmed (directly from the label CSV, no model needed) that true labels
+  do not drift across the replay window -- ruling out "cache saturation /
+  the data dries up" and pointing at a live, self-selected feature-
+  distribution-shift artifact instead. `--adaptive` on
+  `evaluate_objective_switch.py` recalibrates the threshold periodically
+  against the replay's own recent utility distribution. Not yet run against
+  the real model/trace -- do not describe this as fixed until
+  `real_objective_switch_adaptive.csv` is reviewed. Note Finding 21.B:
+  churn/val results show the decision layer degrades *smoothly* under both
+  write-weight changes and a distribution shift it wasn't trained for -- the
+  switch-collapse pathology is specifically a within-replay, single-
+  objective drift problem, not a general trait of the decision layer.
 - **New, report-ready limitation (Finding 21.C): per-cluster horizon
   mismatch is not just a cluster10 quirk.** cluster45 has the same 0.0%
   within-horizon rate as cluster10; only cluster3 (the training cluster)

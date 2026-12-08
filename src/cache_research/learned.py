@@ -1,6 +1,7 @@
 """Shared helpers for frozen learned admission policies (real-trace eval)."""
 from __future__ import annotations
 
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -118,6 +119,9 @@ class LearnedAdmissionPolicy:
         utility_threshold: float = 0.0,
         byte_proxy: bool = False,
         use_numpy: bool = False,
+        target_admit_rate: float | None = None,
+        recalibrate_every: int = 0,
+        recalibrate_window: int = 500,
     ):
         self.torch_model = model
         self.numpy_model = NumpyMLP(checkpoint) if use_numpy else None
@@ -139,11 +143,46 @@ class LearnedAdmissionPolicy:
         self.accepted = 0
         self.last_utilities: list[float] = []
         self.last_hit_preds: list[float] = []
+        # Adaptive recalibration (decision_log.md Finding 20.4 / 22.1): a
+        # threshold calibrated once on an offline aggregate distribution
+        # does not track the live replay's own self-selected utility
+        # distribution (confirmed: true labels do not drift across the
+        # replay, so the once-collapsed accept rate is a live-feature-
+        # distribution-shift artifact, not a change in the data). Disabled
+        # by default (recalibrate_every=0) so existing callers/numbers are
+        # unaffected.
+        self.target_admit_rate = target_admit_rate
+        self.recalibrate_every = recalibrate_every
+        self._recent_utilities: deque[float] = deque(maxlen=recalibrate_window)
+        self._decisions_since_recal = 0
 
     def set_weights(self, hit_weight, byte_weight, write_weight):
         self.hit_weight = hit_weight
         self.byte_weight = byte_weight
         self.write_weight = write_weight
+        # The utility distribution under the new weights has nothing to do
+        # with the old one -- stale pre-switch utilities would otherwise
+        # pollute the next recalibration window.
+        self._recent_utilities.clear()
+        self._decisions_since_recal = 0
+
+    def _maybe_recalibrate(self, utility: float) -> None:
+        if self.recalibrate_every <= 0 or self.target_admit_rate is None:
+            return
+        self._recent_utilities.append(utility)
+        self._decisions_since_recal += 1
+        if self._decisions_since_recal < self.recalibrate_every:
+            return
+        self._decisions_since_recal = 0
+        if len(self._recent_utilities) < self.recalibrate_every:
+            return
+        # Threshold = the quantile of recently-seen utilities that admits
+        # target_admit_rate of them -- tracks the live, self-selected
+        # distribution instead of a static offline one.
+        quantile = 1.0 - self.target_admit_rate
+        self.utility_threshold = float(
+            np.quantile(np.asarray(self._recent_utilities, dtype=float), quantile)
+        )
 
     def observe(self, request):
         if self._pending is not None:
@@ -188,4 +227,7 @@ class LearnedAdmissionPolicy:
             utility > self.utility_threshold and request.size <= cache.capacity
         )
         self.accepted += decision
+        # Recalibrate after deciding, so this step's decision still used the
+        # threshold in effect going in -- only future decisions see the update.
+        self._maybe_recalibrate(utility)
         return decision
