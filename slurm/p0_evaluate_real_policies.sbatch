@@ -26,3 +26,10 @@ python scripts/evaluate_real_policies.py \
 
 python scripts/evaluate_real_policies.py --byte-proxy \
     --out results/real_trace/real_policy_evaluation_byteproxy.csv
+
+# Group 2 diagnostic (decision_log.md Finding 26, Diagnostic 2): per-cluster
+# oracle-calibrated threshold instead of the 0.0 this script has always
+# used. Tests how much of cluster10/cluster45's hit-rate gap is "wrong
+# threshold we never tried" vs. a genuine ranking failure.
+python scripts/evaluate_real_policies.py --calibrate \
+    --out results/real_trace/real_policy_evaluation_calibrated.csv
