@@ -1175,31 +1175,63 @@ silently).
 **Still open, genuinely unexplained -- this is the active Group 2 list
 going forward:**
 
-A. **cluster10 degenerates to "admit everything" for `hits`/`balanced`
-   preferences specifically** (`accepted_decision_rate=1.0`, exactly
-   matching `always_admit`'s hit rate). Only `bytes` (without the proxy)
-   escapes this, and it underperforms `always_admit` outright (0.115 vs.
-   0.500). Why does the decision layer saturate to all-admit for some
-   preferences on this cluster but not others, and not on cluster3/45?
-B. **cluster45 is close but still loses to its best baseline**
-   (`learned[hits,ww=0]`=0.4574 vs. `always_admit`=0.4735, a ~3.5%
-   relative gap). Worth understanding what's different about cluster45
-   that keeps it from cluster3's clean win -- is it churn, size diversity,
-   the horizon mismatch (Finding 21.C), or something else?
-C. **cluster45's byte-benefit AUC is still only middling** (0.597 all-rows,
-   0.494 nonzero-only -- close to random). Why does cluster45's byte
-   relationship stay weak when cluster10's improved so dramatically with
-   the same retraining fix?
-D. **Byte-proxy decision**: now actively harmful for cluster10 (inherits
-   the still-bad hit-benefit sign there), roughly neutral for cluster45,
-   mixed for cluster3. Needs a per-cluster or per-AUC-comparison decision
-   rule rather than a blanket default -- an engineering decision informed
-   by B/C's mechanism, not purely a code fix.
-E. **Churn generalization fails (synthetic pipeline, Finding 21.B)** --
-   unaffected by any Group 1 fix (separate model/pipeline from the
-   real-data one). A tuned heuristic beats the frozen predictor once the
-   workload churns in a way the model never saw in training. Still fully
-   open.
+~~A/B/C~~ -- **mechanistically explained (Finding 26, 27, 28), a single
+coherent story backed by feature-range, bucketed-label-shape, model-
+weight-sensitivity, and live-calibration evidence, not three separate
+puzzles:**
+- A (cluster10 degenerate): genuine ranking failure. `object_size` is the
+  model's dominant hit-benefit feature everywhere, but 99.999% of
+  cluster10's rows are tied on size, so ranking within that bulk falls to
+  frequency/recency features that are both crushed by cluster3's
+  normalization and have the wrong shape for cluster10's binary
+  first-sighting structure. Confirmed not fixable by thresholding alone
+  -- even the oracle-calibrated threshold collapses it further (Finding
+  28), the opposite of what the row-level match-rate diagnostic implied.
+- B (cluster45 close-miss): a correctly-*signed* but undersized
+  relationship. cluster45's true object_size-hit_benefit correlation
+  (-0.169) has the same sign as cluster3's (-0.590), just weaker --
+  consistent with cluster45's hit-benefit AUC (0.675) landing in the same
+  range as cluster3's own in-sample AUC (0.676). A magnitude mismatch,
+  not an inverted one.
+- C (cluster45 byte AUC still mediocre): the shared-hidden-layer's
+  byte-benefit size-sensitivity is underfit on cluster3 (whose own
+  size-byte relationship is weak, 0.040) and only leaks in enough,
+  through the shared trunk, to handle cluster10's easy bimodal
+  outlier-vs-bulk ranking task -- not cluster45's harder, continuous one,
+  even though cluster45's true relationship is if anything cleaner
+  (Diagnostic #4).
+- **PINNED (Finding 29), not started -- resume after D/E:** training on a
+  second, size-diverse cluster would directly target B/C's shared root
+  cause (underfit size-sensitivity calibrated to cluster3 alone) --
+  reconnects the long-deferred "pool multiple training clusters" item
+  (Finding 22/25) with a concrete mechanism it didn't have before.
+  Explicitly deferred by the user: "it will probably need more label
+  generation work to be done" -- requires generating full counterfactual
+  labels for a second real cluster (the same multi-hour Great-Lakes-
+  walltime cost as Finding 7/13), not a quick follow-up. Needs an
+  explicit decision on which cluster before starting, given the 12/08
+  freeze-date pressure already on record.
+~~D. Byte-proxy decision~~ -- **DECIDED (Finding 29): do not recommend it.**
+  Already defaults to off in every script; decision is to keep it that
+  way and not suggest enabling it in the report, given it was a
+  reasonable mitigation for the old, leak-damaged model (Finding 20.3)
+  but the retrained model's own byte-benefit head is now better nearly
+  everywhere tested (catastrophic harm on cluster10, mixed-to-neutral
+  elsewhere). Kept in scripts as an available ablation, not a default.
+~~E. Churn generalization fails~~ -- **diagnosed locally (Finding 29): a
+  different mechanism from A/B/C, not a recurrence of it.** No
+  normalization crush, no sign flips between train and churn-val for any
+  of the 10 features -- unlike cluster10's case. What shifts is relative
+  magnitude: `historical_frequency`'s correlation with `net_hit_benefit`
+  weakens under churn (+0.172 -> +0.051) while `recent_frequency`'s and
+  `decayed_frequency`'s strengthen (+0.091 -> +0.140, +0.078 -> +0.122) --
+  a representation-reweighting failure (the model leans on long-run
+  history, which churn makes less informative, and under-leans on
+  recency, which churn makes more informative), not a range/sign problem.
+  **Awaiting a Great Lakes run** of the new
+  `scripts/analyze_synthetic_sensitivity.py` /
+  `slurm/analyze_synthetic_sensitivity.sbatch` to confirm this directly
+  from the model's own weights before calling E closed.
 
 **Deliberately still deferred, lowest priority (unchanged from Finding
 22):** pooling multiple training clusters for a real RQ1/RQ3 generalization
@@ -1424,6 +1456,215 @@ sbatch slurm/analyze_model_sensitivity.sbatch   # new, independent, cheap
 
 Both are independent of each other and of anything still running; neither
 needs retraining or touches the model checkpoint.
+
+### Finding 28: oracle calibration backfires everywhere at the live-replay level (a real methodological finding); model sensitivity confirms and refines the A/B/C mechanism
+
+**Diagnostic #2 result, and it is a genuine surprise: the full-aggregate
+oracle threshold makes EVERY tested cluster/preference WORSE at the
+end-to-end live-replay level, including cluster3 itself.**
+(`real_policy_evaluation_calibrated.csv` vs. the uncalibrated run,
+`learned[*, ww=0]` hit_rate):
+
+| cluster | preference | uncalibrated | oracle-calibrated | best baseline |
+|---|---|---:|---:|---:|
+| cluster3 | hits | 0.7107 | 0.7000 | 0.6449 |
+| cluster3 | bytes | 0.6436 | 0.6134 | 0.6449 |
+| cluster3 | balanced | 0.7113 | 0.6693 | 0.6449 |
+| cluster10 | hits | 0.5001 (degenerate: admits everything) | **0.0000** (degenerate: admits almost nothing, tau=1.05) | 0.5001 |
+| cluster10 | bytes | 0.1150 | 0.0205 | 0.5001 |
+| cluster45 | hits | 0.4574 | 0.2501 | 0.4735 |
+| cluster45 | bytes | 0.2981 | 0.2381 | 0.4735 |
+
+This directly contradicts what Diagnostic #1's row-level match-rate
+numbers suggested (oracle tau looked like a big win there: match_rate
+0.33->0.68 on cluster3, 0.50->0.89 on cluster10 bytes). **The row-level
+decision metric and the end-to-end live-replay metric are measuring
+different things, and improving one does not mechanically improve the
+other.** Most likely explanation: the oracle tau is fit to match an
+admit-rate target over the *entire* 500k-row offline aggregate (generated
+under `FrequencyThreshold(3)`'s own cache trajectory), but the live
+replay only covers the *first 15,000 requests* under the model's *own*
+admission trajectory from an empty cache -- the same kind of
+offline-aggregate-vs-live-self-selected-distribution mismatch diagnosed
+in Finding 23/24, except this time it is not fixed by a better-trained
+model, because it also interacts with each row's counterfactual label
+being computed under a *fixed reference continuation policy*, not under
+the sequence of decisions the live replay is actually making (CLAUDE.md
+SS4's own caution: "admission changes cache state and can affect later
+decisions" -- this is a concrete instance of exactly that approximation
+gap, not a hypothetical one).
+
+**Practical conclusion: do not pursue full-aggregate oracle calibration
+further as a fix for A or B.** It is not simply "the right threshold we
+hadn't tried" -- it is reliably worse than `tau=0` at the live-replay
+level everywhere tested. If threshold adjustment is worth revisiting at
+all, the validated-but-shelved `--adaptive` mechanism (Finding 23,
+recalibrates against the *live* replay's own recent utility distribution,
+not a static offline aggregate) is the more promising direction, not a
+better static number.
+
+**Diagnostic #3 result: `object_size` is the model's dominant driver for
+`net_hit_benefit` on ALL THREE clusters**, not `historical_frequency` as
+Finding 26's framing emphasized (`model_sensitivity.csv`, ranked by
+`effective_output_swing`): cluster3 11.08, cluster10 5.74, cluster45 3.64,
+all #1. This is consistent with cluster3's own correlation table (Finding
+26): `object_size` correlates with `net_hit_benefit` at -0.590, actually
+*stronger* than `historical_frequency`'s +0.099 -- the model learned
+size as its primary hit-benefit signal, not frequency primarily.
+
+**This refines, not replaces, Finding 26's mechanism for cluster10.**
+`object_size`'s raw range on cluster10 is only moderately compressed
+(z-range 10.795 vs. cluster3's 17.738) -- not nearly as crushed as
+`historical_frequency`'s 0.0012-wide sliver. But 99.999% of cluster10's
+rows share the *exact same* size value (22 bytes, Finding 4) -- so
+`object_size` only usefully separates a handful of rare large outliers
+from the bulk; it cannot discriminate *within* the bulk, which is 99.999%
+of the data and therefore nearly all of what AUC is measuring. Ranking
+within that bulk falls to the next-largest-swing features --
+`time_since_last_access` (0.96), `decayed_frequency` (0.91) -- which
+*are* governed by the crushed, wrong-shaped frequency/recency
+relationship Finding 26 already identified. Both diagnostics are correct
+and complementary: size dominates the model's sensitivity in an absolute
+sense, but frequency/recency dominate the *effective* ranking signal
+within cluster10's near-homogeneous bulk, which is why AUC still lands at
+0.056 (actively backwards, not just noisy) rather than ~0.5 (uninformed).
+
+**For `net_byte_hit_benefit`, a shared-hidden-layer effect likely explains
+why cluster10 transfers (0.970 AUC) and cluster45 doesn't (0.597).** On
+cluster3 (training), `object_size` is *not* the model's top byte-benefit
+feature -- `eviction_victim_frequency` (5.44) and `time_since_last_access`
+(4.97) rank higher, `object_size` is 4th (3.13), consistent with
+cluster3's own weak size-byte correlation (0.040, Finding 26). The
+checkpoint is a single shared hidden layer with two output heads, not two
+independent networks -- so the strong size-sensitivity the hidden layer
+learned *for hit-benefit* (where cluster3's size relationship is strong,
+-0.590) can leak into the byte-benefit head through shared hidden units,
+even though byte-benefit's own training signal for size is weak. On
+cluster10, `object_size` is still the #1 byte-benefit feature (swing
+5.22) -- enough leaked size-sensitivity to correctly separate the rare
+large outliers from the bulk (an easy ranking task, Diagnostic #4).
+On cluster45, `object_size` doesn't even appear in the top 5 byte-benefit
+features (`decayed_frequency` leads at 1.14) -- the same leaked
+size-sensitivity is not enough to resolve cluster45's *continuous,
+moderate* size distribution (Diagnostic #4: a clean monotonic
+relationship, but no easy bimodal shortcut), leaving its byte-benefit AUC
+only middling (0.597).
+
+**This gives A, B, and C a single, coherent, numbers-backed explanation,
+not three unrelated puzzles:**
+- **A (cluster10 hits/balanced degenerate):** genuine ranking failure.
+  `object_size` can't discriminate cluster10's near-uniform bulk;
+  frequency/recency features are crushed by cluster3's normalization
+  *and* have the wrong shape for cluster10's binary first-sighting
+  structure (Finding 26). Not fixable by any single threshold (confirmed
+  directly: even the oracle tau collapses it further, Finding 28).
+- **B (cluster45 close-miss on hit rate):** a *correctly-signed but
+  undersized* relationship, not an inverted one. cluster45's true
+  `object_size`-vs-`net_hit_benefit` correlation is -0.169 -- same sign as
+  cluster3's -0.590, just weaker. The model's learned slope is roughly
+  right in direction, just calibrated to a steeper cluster than cluster45
+  actually is. Consistent with cluster45's hit-benefit AUC (0.675) being
+  in the same range as cluster3's own in-sample AUC (0.676) -- this is a
+  magnitude mismatch, not a representation failure.
+- **C (cluster45 byte AUC still mediocre):** the shared hidden layer's
+  byte-benefit size-sensitivity, underfit on cluster3 (where the true
+  size-byte relationship is weak), leaks in just enough to handle
+  cluster10's easy bimodal outlier-ranking task but not cluster45's
+  harder, continuous one -- even though cluster45's true relationship is
+  if anything cleaner than cluster10's (Diagnostic #4).
+
+**Natural, well-motivated next step, not yet started and not decided on:**
+training on a second, size-diverse cluster (pooling cluster3 with another
+cluster, or re-weighting the loss toward byte-benefit) would directly
+target B and C's shared root cause (underfit size-sensitivity, calibrated
+to cluster3's specific size distribution) rather than being a vague
+"generalization would probably help" claim. This reconnects to the
+long-deferred "pool multiple training clusters" item (Finding 22/25,
+previously lowest priority) with a concrete mechanistic justification it
+didn't have before -- worth an explicit decision with the user before
+attempting it, both because it is a bigger scope change than a diagnostic
+script and because of the 12/08 freeze-date time pressure already on
+record (Finding 22, item 14).
+
+### Finding 29: pooled-training idea pinned for later; D (byte-proxy) decided; E (churn) diagnosed locally -- a different mechanism from A/B/C, new Great Lakes diagnostic written
+
+**Pooled-training idea explicitly pinned, not started.** User: "We keep
+seeing that the learned consequence model does not transfer well. But we
+don't let the model learn the consequences of diverse traces. Let's put a
+pin in that since it will probably need more label generation work to be
+done... Keep track of it so we can come back to it later." Tracked as its
+own open-question item below (not folded into A/B/C's writeup) --
+training on a second, size-diverse real cluster (motivated mechanistically
+by Finding 28's B/C analysis: underfit size-sensitivity calibrated to
+cluster3 alone) requires generating full counterfactual labels for
+whichever second cluster is chosen, which is the same multi-hour
+Great-Lakes-walltime cost documented in Finding 7/13 -- not a quick
+follow-up, correctly deferred.
+
+**D (byte-proxy) -- decided, no code change needed.** `--byte-proxy`
+already defaults to off everywhere (Finding 24 found the problem by
+explicitly passing the flag, not from any default behavior). Given the
+evidence: catastrophic harm on cluster10 (AUC 0.970 -> 0.056, inherits the
+now-bad hit-benefit sign), roughly neutral on cluster45 (0.597 -> 0.611),
+mixed on cluster3 (0.689 -> 0.654 all-rows worse, 0.640 -> 0.693 nonzero
+better) -- **decision: do not recommend the byte-proxy going forward.**
+It was a reasonable mitigation for the *old*, leak-damaged model's broken
+byte-benefit head (Finding 20.3); the retrained model's own head is now
+better nearly everywhere it was tested. Keep the flag in the scripts as
+an available ablation/fallback, not as a recommendation. Report framing:
+state this as a decision reversed by evidence (Finding 20.3's original
+recommendation no longer holds), not silently dropped.
+
+**E (churn generalization, Finding 21.B) -- diagnosed locally, and it is
+a genuinely different mechanism from A/B/C, not the same one recurring.**
+Loaded the per-example label CSVs already in the repo (54 non-churn train
+traces, 167,955 rows; 36 churn-val traces, 172,374 rows -- these CSVs
+exist alongside `dataset/experiments{,_churn}/{train,val,test}/*.json`
+since the synthetic generator writes per-example counterfactual labels
+directly, no separate label-generation step needed here unlike the
+real-data pipeline).
+
+*No normalization crush, unlike A.* Every feature's z-scored range under
+churn is comparable to (sometimes wider than) its training range --
+`historical_frequency`'s churn range [-0.32, 16.46] is narrower than
+train's [-0.32, 41.58] (~40%) but nothing like cluster10's 0.0012-wide
+sliver. `cache_occupancy_ratio`'s churn minimum (-3.00) matches train's
+own minimum exactly -- no OOD excursion either.
+
+*No sign flips, unlike A.* Every one of the 10 features keeps the same
+correlation sign between train and churn-val for both targets.
+
+*What actually shifts: relative magnitude, not sign or range.*
+`historical_frequency`'s correlation with `net_hit_benefit` weakens under
+churn (train +0.172 -> churn-val +0.051), while `recent_frequency`'s and
+`decayed_frequency`'s *strengthen* (+0.091 -> +0.140, +0.078 -> +0.122).
+Mechanistically sensible: `churn_phases` re-ranks Zipf popularity in
+phases, so accumulated long-run history becomes less predictive of future
+value once the ranking changes, while recent behavior becomes relatively
+more informative -- exactly the kind of reweighting a model trained only
+on stable (non-churn) traces has no reason to have learned. This is a
+*representation-reweighting* failure under distribution shift, not a
+range-crushing/sign-inversion one -- consistent with Finding 21.B's own
+observation that the decision layer degrades *smoothly* under churn
+(no collapse), unlike cluster10's ranking failure.
+
+**New diagnostic written, not yet run (needs Great Lakes/torch).**
+`scripts/analyze_synthetic_sensitivity.py` -- same closed-form-Jacobian
+method as Diagnostic #3 (Finding 27/28), pointed at the synthetic
+checkpoint (`models/mlp_multioutput_v1.pt`) and the train/churn-val CSVs
+already in the repo. Tests whether the model's own learned weights lean
+more heavily on `historical_frequency` than `recent_frequency`/
+`decayed_frequency`, as the correlation shift above predicts, directly
+from the model rather than inferring it from correlations alone (the same
+distinction Diagnostic #3 drew for A/B/C).
+
+```
+sbatch slurm/analyze_synthetic_sensitivity.sbatch
+```
+
+Independent of everything else currently queued; no raw trace
+regeneration, no retraining, ~10 min budget (should finish in well under
+a minute given the data sizes involved).
 
 ## Open questions / next steps
 
