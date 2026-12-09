@@ -2435,6 +2435,292 @@ GBDT the same way, differently, or not at all -- cluster45 is no longer
 a clean held-out comparison point here since it's now training data,
 only cluster10 is.
 
+### Finding 41: MMoE and pooled-GBDT results -- MMoE did not fix its motivating target, and pooled GBDT's dramatic AUC fix on cluster10 is completely wasted at the live-replay level (and is mechanistically a different failure mode from Finding 28)
+
+Both jobs completed and results pulled. Neither is the clean win the
+"report the best case" framing might suggest -- reporting both exactly
+as measured.
+
+**MMoE (single-cluster, 8 experts x hidden=32) vs. the baseline MLP --
+AUC comparison:**
+
+| cluster | target | MLP | GBDT | MMoE |
+|---|---|---|---|---|
+| cluster3 (train) | hit | 0.676 | 0.744 | 0.635 |
+| cluster3 (train) | byte | 0.689 | 0.719 | 0.629 |
+| cluster10 (held out) | hit | 0.056 | 0.977 | 0.043 |
+| cluster10 (held out) | byte | 0.970 | 0.126 | **0.999** |
+| cluster45 (held out) | hit | 0.675 | 0.692 | 0.618 |
+| cluster45 (held out) | byte | 0.597 | 0.463 | **0.531** |
+
+MMoE's motivating target, stated explicitly in Finding 39, was
+cluster45's byte-benefit AUC -- the specific number Finding 28 named as
+the shared-hidden-layer-leakage symptom per-task gating was supposed to
+let the model escape. **It did not improve; it got slightly worse**
+(0.597 -> 0.531), landing between the MLP and GBDT rather than beating
+either. Every other AUC also moved down relative to the MLP except
+cluster10's byte-benefit (already near-ceiling at 0.970, nudged to
+0.999) and cluster10's hit-benefit (already badly inverted at 0.056,
+now more inverted at 0.043). Row-level AUC alone would call this a wash
+at best for the one metric motivating the architecture, not a win.
+
+**But the live-replay numbers tell a different, genuinely interesting
+story for cluster45.** At `ww=0.0` (no write-cost penalty), MMoE's
+`byte_hit_rate` on cluster45 is **0.382** -- higher than both the
+baseline MLP (0.340) and the single-cluster GBDT (0.361) -- despite
+having the *worst* row-level byte AUC of the three (0.531 vs. 0.597 vs.
+0.463). Same pattern on `hits` (MMoE 0.418 vs. MLP 0.396 vs. GBDT 0.396)
+and `balanced` (MMoE 0.414 vs. MLP 0.389 vs. GBDT 0.383) at `ww=0.0`.
+cluster10 is roughly a wash: MMoE's `bytes, ww=0.0` byte_hit_rate is
+0.125 vs. MLP's 0.115 (small genuine improvement, not degenerate), and
+neither architecture's `hits` preference on cluster10 produces a
+non-degenerate policy (both collapse to `always_admit`-equivalent at
+`ww=0`, a pre-existing issue, not new here). **Net assessment: MMoE is
+the best-performing architecture on cluster45's live policy outcomes at
+`ww=0`, for reasons the row-level AUC comparison does not predict and
+does not credit** -- another instance of Finding 28's warning that AUC
+and live policy outcome can diverge, this time in MMoE's favor rather
+than against it. Given the explicit model-size caveat from Finding 39
+(8x32 MMoE vs. 770-param MLP, not parameter-matched), this result cannot
+cleanly separate "gating helped" from "more capacity helped," but it is
+a real, measured result either way, not a wash.
+
+**Pooled GBDT (cluster3+cluster45 train, cluster10 held out) -- AUC
+comparison against the single-cluster GBDT baseline:**
+
+| cluster | target | single-cluster GBDT | pooled GBDT |
+|---|---|---|---|
+| cluster10 (held out both ways) | hit | 0.977 | 0.974 |
+| cluster10 (held out both ways) | byte | **0.126** | **0.997** |
+| cluster45 (held out -> now training data) | hit | 0.692 | 0.789 |
+| cluster45 (held out -> now training data) | byte | 0.463 | 0.541 |
+
+cluster10's byte-benefit AUC moving from 0.126 to 0.997 is, by row-level
+AUC alone, the single most dramatic number in this entire project.
+**It is also completely wasted at the live-replay level, and worse than
+that -- it is a regression in live behavior relative to the
+single-cluster baseline.** At `ww=0.0`, cluster10's `bytes` policy under
+pooled GBDT has `accepted_decision_rate=1.0` and `byte_hit_rate` exactly
+equal to `always_admit`'s (0.500067 both, to 6 decimal places) -- the
+policy is accepting literally everyone, not making any decision at all.
+The single-cluster GBDT's cluster10 `bytes` policy, by contrast, was
+genuinely selective (`accepted_decision_rate=0.545`, `byte_hit_rate`
+0.1145 -- a losing policy relative to `always_admit`, but a real one).
+Pooling did not fix that losing policy; it replaced it with a
+non-policy. The same full collapse hits `balanced` too
+(`accepted_decision_rate` 0.483/0.017 at baseline -> 1.0/0.930 pooled).
+`hits` was already collapsed to `always_admit`-equivalent at baseline
+(pre-existing, not new here).
+
+**Mechanism, confirmed directly from the diagnostics, and distinct from
+Finding 28's mechanism:** `real_label_auc_diagnostics_gbdt_pooled.csv`
+shows cluster10's `net_byte_hit_benefit` label has **zero true negative
+rows** (`label_neg=0`, out of 499,487) -- every row is either positive
+or exactly zero. `pred_admit_pct` for this target/cluster is **100.0%**
+-- the pooled GBDT predicts a positive byte-benefit for every single
+row, with no exceptions. Because there are no true negatives to
+misrank, predicting uniformly positive against a label space with only
+positives-or-zeros still lets AUC-with-zeros-as-negative reach 0.997:
+AUC only credits correctly ranking the zero-labeled rows below the
+positive-labeled ones, and apparently the relative *ranking* among all
+of them is excellent -- but the model's raw output scale is uniformly
+positive regardless, so no threshold at all (not even the oracle one:
+`oracle_tau=0.0381`, `match_rate_oracle_tau=0.5006`,
+`pred_admit_pct_oracle_tau=99.72%` -- barely above the no-information
+baseline despite having access to the true labels for calibration)
+can recover a meaningful decision boundary from it. This is a different
+failure mode from Finding 28's oracle-calibration-backfires result
+(there, the ranking itself was fine and a *correctly*-calibrated
+threshold still hurt live outcomes due to distribution mismatch; here,
+the ranking is excellent but the absolute output scale is degenerately
+one-sided, so *no* threshold choice, oracle or otherwise, can produce a
+real decision rule). Worth keeping both mechanisms distinct in the final
+report -- "AUC doesn't predict policy quality" is not one lesson, it is
+at least two different ones so far.
+
+cluster45 is no longer a held-out comparison for pooled GBDT (it is now
+training data), so its AUC/policy improvement is expected and not a
+generalization claim; not analyzed further here for that reason.
+
+**Net read on "report the best case for all models":** best-case
+numbers cannot be read off AUC tables alone for either experiment run
+here -- both show the row-level metric pointing one way and the live
+policy outcome pointing a different way, in both directions (MMoE: AUC
+flat-to-worse, policy better; pooled GBDT: AUC dramatically better,
+policy degenerate). Recommend the final report's "best case per
+architecture" comparison be built from the live-replay policy table,
+not the AUC table, with AUC reported alongside as a secondary diagnostic
+-- consistent with Finding 28's original recommendation, now reinforced
+by two more examples of exactly why.
+
+### Finding 42: consolidated cross-architecture best-case table (live-replay, ww=0) -- the comparison grid is not symmetric yet, and no learned variant beats always_admit on any genuinely held-out cluster
+
+User asked to build a consolidated "best case per model" table and
+whether the same comparisons (single-cluster vs. pooled) have been run
+for all three architectures.
+
+**Symmetry check -- they have not:**
+
+| | single-cluster | pooled (cluster3+45) | is_first_sighting |
+|---|---|---|---|
+| MLP | done (Finding 24) | done (Finding 31/32) | done (Finding 38, rejected: regression) |
+| GBDT | done (Finding 33/34) | done (Finding 40/41) | done (Finding 38, rejected: no-op) |
+| MMoE | done (Finding 39/41) | **not run** | n/a |
+
+MMoE has no pooled variant. Not built without being asked, consistent
+with CLAUDE.md -- flagged as a gap, not filled silently.
+
+**Consolidated table**, live-replay policy outcomes at `write_weight=0.0`
+(chosen because Finding 41 showed the row-level AUC actively misleads at
+`ww=0` for both experiments run so far -- this is the metric that
+actually matters for the report):
+
+`hits` preference (`hit_rate`):
+
+| cluster | always_admit | MLP single | MLP pooled | GBDT single | GBDT pooled | MMoE single | best |
+|---|---|---|---|---|---|---|---|
+| cluster3 (train) | 0.6405 | 0.7107 | 0.6891 | **0.7202** | 0.7105 | 0.6946 | GBDT single |
+| cluster10 (held out) | 0.5001 | 0.5001* | 0.5001* | 0.5001* | 0.5001* | 0.5001* | tie -- all collapse to always_admit* |
+| cluster45 (held out/in-sample†) | **0.4735** | 0.4574 | 0.4720 | 0.4569 | 0.4687† | 0.4628 | **always_admit** |
+
+`bytes` preference (`byte_hit_rate`):
+
+| cluster | always_admit | MLP single | MLP pooled | GBDT single | GBDT pooled | MMoE single | best |
+|---|---|---|---|---|---|---|---|
+| cluster3 (train) | 0.5685 | 0.5942 | 0.5739 | **0.6022** | 0.5926 | 0.5780 | GBDT single |
+| cluster10 (held out) | 0.5001 | 0.1150 | 0.4800 | 0.1145 | 0.5001‡ | 0.1251 | **always_admit** (GBDT-pooled's match is a degenerate non-policy, not a real win) |
+| cluster45 (held out/in-sample†) | **0.4535** | 0.3405 | 0.4376 | 0.3606 | 0.4410† | 0.3818 | **always_admit** |
+
+\* pre-existing `always_admit`-equivalent collapse on every variant, not
+new to any experiment this covers.
+† cluster45 is training data for pooled GBDT, so this column is
+in-sample, not a held-out comparison -- shown for completeness, not a
+fair fight against the other five columns.
+‡ degenerate: admits literally everyone (`accepted_decision_rate=1.0`),
+numerically equal to `always_admit` but not a real decision (Finding
+41's mechanism: zero true negatives in the label, 100% positive
+predictions).
+
+**Headline, stated plainly rather than tuned away:** on every
+genuinely held-out cluster (cluster10 under every variant; cluster45
+under every variant except pooled GBDT's in-sample numbers), **no
+learned model of any architecture or training regime beats
+`always_admit`** at `ww=0`. The only cluster where any learned model
+wins is cluster3, the training cluster itself, where the single-cluster
+GBDT is consistently best on both preferences. This is exactly the
+"cases where simple policies win" CLAUDE.md Section 11 asks to report,
+not explain away -- it belongs in the final report as a primary result,
+not a footnote.
+
+Not yet checked: whether this picture changes at `ww=1.0` (the
+write-cost-penalized setting) -- not built here since the user's framing
+("best case") pointed at the unconstrained `ww=0` numbers first; worth a
+follow-up pass before the report is finalized if the write-cost
+objective is reported on its own.
+
+### Finding 43: ww=1.0 comparison table (write-cost-penalized objective) -- held-out clusters collapse almost everywhere; cluster3 is the only cluster with a genuine, non-degenerate write-cost trade-off
+
+Built from the five policy-evaluation CSVs already on disk (no new
+Great Lakes run needed for this table). `write_ratio` =
+`admitted_bytes_per_requested_byte`; `always_admit` reference per
+cluster: cluster3 (0.6405 hit / 0.5685 byte / 0.4315 write), cluster10
+(0.5001 / 0.5001 / 0.4999), cluster45 (0.4735 / 0.4535 / 0.5465).
+
+`hits` preference, `ww=1.0` -- (hit_rate, write_ratio):
+
+| cluster | MLP single | MLP pooled | GBDT single | GBDT pooled | MMoE single |
+|---|---|---|---|---|---|
+| cluster3 (train) | 0.629, 0.0059 | 0.490, 0.0037 | 0.370, 0.0038 | 0.479, 0.0051 | 0.521, 0.0049 |
+| cluster10 (held out) | 0.162, 0.4998 | 0.500, 0.4999\* | 0.500, 0.4999\* | 0.500, 0.4999\* | 0.147, 0.4998 |
+| cluster45 (held out/in-sample†) | 0.344, 0.0593 | 0.279, 0.0422 | 0.276, 0.0418 | 0.308, 0.0485† | 0.329, 0.0569 |
+
+`bytes` preference, `ww=1.0` -- (byte_hit_rate, write_ratio):
+
+| cluster | MLP single | MLP pooled | GBDT single | GBDT pooled | MMoE single |
+|---|---|---|---|---|---|
+| cluster3 (train) | 0.346, 0.0028 | 0.287, 0.0014 | 0.0, 0.0 | 0.0, 0.0 | 0.273, 0.0012 |
+| cluster10 (held out) | 0.074, 0.0740 | 0.0, 0.0 | 0.0, 0.0 | 0.0, 0.0 | 0.0, 0.0 |
+| cluster45 (held out/in-sample†) | 0.048, 0.0393 | 0.013, 0.0064 | 0.0015, 0.0007 | 0.000004, 0.000004 | 0.0023, 0.0005 |
+
+\* collapses to the `always_admit`-equivalent decision (write_ratio
+barely moves off the baseline at all -- the opposite failure mode from
+"admits nothing," and on cluster10's `hits` preference this is actually
+*worse* than always_admit: MLP single and MMoE single keep write_ratio
+essentially unchanged (0.4998 vs. 0.4999) while hit_rate collapses
+(0.162, 0.147 vs. 0.500) -- paying almost the full write cost for a
+much worse hit rate, the losing direction of the trade-off).
+† in-sample for pooled GBDT (cluster45 is training data there).
+
+**Pattern, stated plainly:** under the `bytes` preference specifically,
+every architecture's held-out-cluster write_ratio crashes toward
+**zero** (admits almost nothing) and the byte-hit-rate crashes
+proportionally with it -- this is not a meaningful write-cost/benefit
+trade-off, it is the policy shutting down admission almost entirely
+once write-cost pressure meets a cluster the model doesn't fit well.
+The *only* cluster where any architecture produces a genuine,
+non-degenerate trade-off is cluster3, the training cluster -- and
+there, **MLP (single-cluster) is the standout for `bytes`**: a 99.3%
+write-volume reduction vs. `always_admit` (0.0028 vs. 0.4315) while
+retaining 61% of `always_admit`'s byte-hit-rate (0.346 vs. 0.569). GBDT
+(both variants) instead collapses to rejecting everything on cluster3's
+`bytes` preference specifically -- a genuine architecture difference on
+this one cell, not a tie.
+
+For `hits` at `ww=1.0`, no architecture clearly dominates on cluster3:
+ranked by hit-rate retained per unit of write cost spent (hit_rate /
+write_ratio), MLP pooled is highest (~134) despite having a lower
+absolute hit_rate (0.490) than MLP single (0.629, ratio ~107) -- a
+genuine Pareto trade-off between absolute benefit and efficiency, not a
+single winner. Not collapsing this to one number; both readings are
+valid depending on which the final report weights.
+
+One coincidental-looking match worth flagging rather than hiding: GBDT
+single and GBDT pooled produce **bit-identical** `balanced, ww=1.0`
+results on cluster45 (byte_hit_rate=0.04312820016983496,
+write_ratio=0.0414056785411009 for both) -- and both exactly match the
+`size_p25_10` heuristic baseline's numbers on the same cluster. Most
+likely explanation: at this preference/write-weight combination, the
+write-cost term dominates the utility function enough that both GBDT
+variants' admission decisions reduce to "admit only if below the 25th
+size percentile," independent of their very different byte-benefit
+predictions elsewhere -- consistent with the project's recurring
+"models collapse to simple heuristics under certain weight regimes"
+pattern (cf. the original switch-collapse, Finding 20.4). Not
+independently verified beyond the numeric coincidence; flagging as the
+likely mechanism, not a confirmed one.
+
+### Finding 44: MMoE pooled-training variant implemented, closing the symmetry gap from Finding 42, awaiting a Great Lakes run
+
+User: "I want the same comparisons for the MLP GBDT and MMoE so make
+that happen" -- Finding 42 flagged MMoE as the one architecture without
+a pooled-training variant; this closes that gap.
+
+`scripts/train_real_mmoe_pooled.py` (new) mirrors
+`scripts/train_real_pooled.py` and `scripts/train_real_gbdt_pooled.py`
+exactly (same `TRAIN_CSVS` cluster3+cluster45, same `CHECK_CSVS`
+cluster10-only, same pooled random 85/15 split) but builds an `MMoE`
+via `cache_research.mmoe_model.build_mmoe_model` instead of a plain MLP
+or GBDT -- same 8-expert/hidden=32 configuration as the single-cluster
+MMoE (Finding 39), same hyperparameters. Writes a separate checkpoint
+(`models/mmoe_real_multioutput_pooled_v1.pt`); does not touch the
+single-cluster MMoE. No changes needed to the evaluation scripts --
+`--model-type mmoe` with an explicit `--checkpoint` already works for
+any MMoE checkpoint path (Finding 39).
+
+**Great Lakes run:**
+
+```
+sbatch slurm/train_real_mmoe_pooled.sbatch
+```
+
+Writes `real_decision_evaluation_mmoe_pooled.csv`,
+`real_label_auc_diagnostics_mmoe_pooled.csv`,
+`real_policy_evaluation_mmoe_pooled.csv`. Once pulled, the comparison
+grid across all three architectures x both training regimes (minus
+`is_first_sighting`, already rejected for both MLP and GBDT in Finding
+38 and not applicable to MMoE) is finally symmetric, and Finding 42's
+and Finding 43's tables can get their last column filled in.
+
 ## Open questions / next steps
 
 - ~~Switch-collapse (Finding 20.4)~~ -- **RESOLVED as a side effect of
