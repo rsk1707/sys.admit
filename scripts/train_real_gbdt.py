@@ -13,14 +13,24 @@ feature values, which is the whole point of trying this (Finding 26:
 the MLP's cluster10 failure traced to z-score normalization crushing
 historical_frequency's range).
 
+--feature-set first_sighting (Finding 36 fix attempt): adds
+is_first_sighting (derived from historical_frequency==0, no label
+regeneration needed) to separate "never seen before" from "seen long
+ago" -- time_since_last_access's shared sentinel value for both was
+Finding 36's confirmed cause of cluster10's byte-benefit AUC collapsing
+to 0.126. Writes to a separate checkpoint so the baseline stays intact.
+
 Run from the repository root:
     PYTHONPATH=src python scripts/train_real_gbdt.py
+    PYTHONPATH=src python scripts/train_real_gbdt.py --feature-set first_sighting
 """
+import argparse
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from cache_research.features import with_derived_features
 from cache_research.gbdt_model import fit_gbdt_models, save_gbdt_checkpoint, TARGETS
 
 SEED = 42
@@ -29,7 +39,6 @@ CHECK_CSVS = {
     "cluster10": Path("results/real_trace/cluster10_horizon500_budget.csv"),
     "cluster45": Path("results/real_trace/cluster45_horizon500.csv"),
 }
-OUTPUT_PATH = Path("models/gbdt_real_multioutput_v1.joblib")
 VAL_FRACTION = 0.15
 # Same exclusion as train_real.py, for the same reason (constant within
 # a single-capacity trace, catastrophic across clusters) -- keep the
@@ -69,14 +78,30 @@ def report_metrics(split_name, models, X, y, target_mean):
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--feature-set", choices=["baseline", "first_sighting"], default="baseline",
+    )
+    args = parser.parse_args()
     np.random.seed(SEED)
 
     full_train_df = pd.read_csv(TRAIN_CSV)
     extra_check_dfs = {name: pd.read_csv(path) for name, path in CHECK_CSVS.items()}
 
+    if args.feature_set == "first_sighting":
+        full_train_df = with_derived_features(full_train_df)
+        extra_check_dfs = {name: with_derived_features(df) for name, df in extra_check_dfs.items()}
+        output_path = Path("models/gbdt_real_multioutput_firstsighting_v1.joblib")
+        expected_n_features = 10
+    else:
+        output_path = Path("models/gbdt_real_multioutput_v1.joblib")
+        expected_n_features = 9
+
     feature_names = [c for c in full_train_df.columns if c not in METADATA]
-    if len(feature_names) != 9:
-        raise ValueError(f"Expected 9 features (cache_capacity excluded); got {feature_names}")
+    if len(feature_names) != expected_n_features:
+        raise ValueError(
+            f"Expected {expected_n_features} features (cache_capacity excluded); got {feature_names}"
+        )
     for name, df in extra_check_dfs.items():
         if set(df.columns) != set(full_train_df.columns):
             raise ValueError(f"Train and {name} columns differ")
@@ -117,15 +142,16 @@ def main():
         report_metrics(f"Held-out check ({completeness_label(df, name)})", models, X_extra, y_extra, target_mean)
 
     save_gbdt_checkpoint(
-        OUTPUT_PATH,
+        output_path,
         models,
         feature_names,
         seed=SEED,
         training_seconds=training_seconds,
         train_source="cluster3 train split, 85%",
         val_source="cluster3 val split, 15% held out",
+        feature_set=args.feature_set,
     )
-    print(f"\nModel saved to {OUTPUT_PATH}")
+    print(f"\nModel saved to {output_path}")
     print(
         "NOTE: proof-of-concept only -- one training cluster, same as the "
         "MLP baseline. Not a generalization claim; a comparison point for it."

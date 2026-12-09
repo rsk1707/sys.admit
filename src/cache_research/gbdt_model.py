@@ -23,6 +23,7 @@ import numpy as np
 from sklearn.ensemble import HistGradientBoostingRegressor
 
 from cache_research.core import FeatureTracker, LRUCache
+from cache_research.features import DERIVED_FEATURE, derive_live_feature, with_derived_features
 
 TARGETS = ["net_hit_benefit", "net_byte_hit_benefit"]
 
@@ -132,6 +133,7 @@ class GBDTAdmissionPolicy:
         self.decisions += 1
         feat = self.tracker.features(cache, request).as_dict()
         self._flush_pending()
+        feat = derive_live_feature(feat)
 
         x = np.array([[feat[name] for name in self.feature_names]], dtype=np.float64)
         hit_benefit = float(self.models["net_hit_benefit"].predict(x)[0])
