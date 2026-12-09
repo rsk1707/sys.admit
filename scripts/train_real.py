@@ -31,16 +31,23 @@ from torch import nn
 
 SEED = 42
 TRAIN_CSV = Path("results/real_trace/cluster3_horizon500.csv")
-# Two illustrative check clusters, not a generalization claim either way --
-# cluster45 sits intermediate between cluster3 and cluster10 on both churn
-# and object-size diversity (docs/decision_log.md), so comparing its
-# transfer behavior against cluster10's tests whether byte-benefit
+# Both are genuinely held-out check clusters, not a generalization claim
+# either way -- cluster45 sits intermediate between cluster3 and cluster10 on
+# both churn and object-size diversity (docs/decision_log.md), so comparing
+# its transfer behavior against cluster10's tests whether byte-benefit
 # transfer failure (Finding 9) scales with size-distance from cluster3.
+#
+# cluster10 used to double as the early-stopping validation set, which meant
+# its "transfer" numbers reflected a model-selection decision made using
+# cluster10 data, not a genuinely unseen cluster (decision_log.md Finding
+# 22, item 2). Early stopping now uses a held-out slice of cluster3's own
+# training data instead, so cluster10 and cluster45 are both clean checks.
 CHECK_CSVS = {
     "cluster10": Path("results/real_trace/cluster10_horizon500_budget.csv"),
     "cluster45": Path("results/real_trace/cluster45_horizon500.csv"),
 }
 OUTPUT_PATH = Path("models/mlp_real_multioutput_v1.pt")
+VAL_FRACTION = 0.15
 
 TARGET_NAMES = ["net_hit_benefit", "net_byte_hit_benefit"]
 # cache_capacity is constant within any single trace run (12673 for cluster3,
@@ -109,24 +116,24 @@ def main():
     np.random.seed(SEED)
     torch.manual_seed(SEED)
 
-    train_df = pd.read_csv(TRAIN_CSV)
-    # cluster10 remains the early-stopping driver (unchanged behavior from
-    # the original run); cluster45 is an additional, report-only check.
-    val_df = pd.read_csv(CHECK_CSVS["cluster10"])
-    extra_check_dfs = {
-        name: pd.read_csv(path)
-        for name, path in CHECK_CSVS.items()
-        if name != "cluster10"
-    }
+    full_train_df = pd.read_csv(TRAIN_CSV)
+    extra_check_dfs = {name: pd.read_csv(path) for name, path in CHECK_CSVS.items()}
 
-    feature_names = [c for c in train_df.columns if c not in METADATA]
+    feature_names = [c for c in full_train_df.columns if c not in METADATA]
     if len(feature_names) != 9:
         raise ValueError(f"Expected 9 features (cache_capacity excluded); got {feature_names}")
-    if set(train_df.columns) != set(val_df.columns):
-        raise ValueError("Train and validation columns differ")
     for name, df in extra_check_dfs.items():
-        if set(df.columns) != set(train_df.columns):
+        if set(df.columns) != set(full_train_df.columns):
             raise ValueError(f"Train and {name} columns differ")
+
+    # Held-out validation split carved out of cluster3's own rows (shuffled,
+    # fixed seed) -- NOT cluster10 -- so both check clusters stay genuinely
+    # unseen. See the CHECK_CSVS comment above for why this changed.
+    shuffled_idx = np.random.RandomState(SEED).permutation(len(full_train_df))
+    n_val = int(round(len(full_train_df) * VAL_FRACTION))
+    val_idx, train_idx = shuffled_idx[:n_val], shuffled_idx[n_val:]
+    train_df = full_train_df.iloc[train_idx].reset_index(drop=True)
+    val_df = full_train_df.iloc[val_idx].reset_index(drop=True)
 
     X_train = train_df[feature_names].to_numpy(dtype=np.float32)
     X_val = val_df[feature_names].to_numpy(dtype=np.float32)
@@ -136,13 +143,19 @@ def main():
     if not all(np.isfinite(a).all() for a in (X_train, X_val, y_train, y_val)):
         raise ValueError("Nonfinite values in features or labels")
 
-    train_label = completeness_label(train_df, "cluster3")
-    val_label = completeness_label(val_df, "cluster10")
+    # completeness_label() describes coverage of a cluster's full window; it
+    # is not meaningful on a random row-subsample of that window (the max
+    # trace_position lands in whichever split happened to draw the last row),
+    # so report cluster3's overall completeness once, not per split.
+    cluster3_completeness = completeness_label(full_train_df, "cluster3")
+    train_label = f"cluster3 train split, {1 - VAL_FRACTION:.0%}"
+    val_label = f"cluster3 val split, {VAL_FRACTION:.0%} held out"
+    print(f"Source: {cluster3_completeness}")
     print(f"Train ({train_label}): {len(X_train):,} samples")
-    print(f"'Validation' ({val_label}): {len(X_val):,} samples")
+    print(f"Validation ({val_label}): {len(X_val):,} samples")
     for name, df in extra_check_dfs.items():
         extra_label = completeness_label(df, name)
-        print(f"Additional check ({extra_label}): {len(df):,} samples")
+        print(f"Held-out check ({extra_label}): {len(df):,} samples")
 
     feature_mean = X_train.mean(axis=0)
     feature_std = X_train.std(axis=0)
@@ -214,7 +227,7 @@ def main():
         TARGET_NAMES, target_mean, target_std,
     )
     report_metrics(
-        f"'Validation' ({val_label})",
+        f"Validation ({val_label})",
         model, X_val_t, y_val_t, TARGET_NAMES, target_mean, target_std,
     )
     for name, df in extra_check_dfs.items():
@@ -223,7 +236,7 @@ def main():
         X_extra_t = torch.from_numpy((X_extra - feature_mean) / feature_std)
         y_extra_t = torch.from_numpy((y_extra - target_mean) / target_std)
         report_metrics(
-            f"Additional check ({completeness_label(df, name)})",
+            f"Held-out check ({completeness_label(df, name)})",
             model, X_extra_t, y_extra_t, TARGET_NAMES, target_mean, target_std,
         )
 

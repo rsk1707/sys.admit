@@ -1,136 +1,92 @@
 #!/usr/bin/env python3
 """End-to-end admission policy evaluation on real Twitter-trace data.
 
-Mirrors the synthetic Experiment 3 (scripts/evaluate_policies.py): a frozen
-learned admission policy is swept across objective preferences and
-write-cost weights, compared against Always Admit and FrequencyThreshold(3)
-baselines, with LRU eviction fixed throughout.
+Checkpoint 2 professor feedback:
+  - Compare learned policy against Always Admit and *tuned* frequency /
+    size thresholds (not only FrequencyThreshold(3)).
+  - Optional byte proxy: predicted_ΔB := predicted_ΔH * object_size.
+  - Uses O(1) FeatureTracker so WINDOW can be raised safely.
 
-SCOPE NOTE (see docs/decision_log.md Finding 10): LearnedAdmission calls
-extract_features(), which scans the ENTIRE accumulated history on every
-miss -- not bounded. This has the same O(n^2)-shaped cost as the
-counterfactual-generation deepcopy issue already fixed, just unfixed here.
-To stay tractable without repeating that multi-hour mistake, this script
-deliberately replays only a small prefix of each cluster (WINDOW below),
-not the full trace. Flagged as a known limitation, not silently hidden.
-
-Uses the real-data model (models/mlp_real_multioutput_v1.pt, trained on
-cluster3, 9 features -- cache_capacity excluded, see Finding 9) and
-real-data-derived utility scales (fit on cluster3's own labels, not the
-synthetic scales, since this model was trained on real units).
+Group 2 diagnostic (decision_log.md Finding 26, Diagnostic 2): this script
+has always used utility_threshold=0.0 for every cluster -- never tried a
+calibrated threshold. --calibrate computes, per cluster, an oracle
+threshold from THAT cluster's own label CSV (calibrate_utility_threshold,
+same mechanism as evaluate_decisions.py's oracle_tau column and
+evaluate_objective_switch.py's --adaptive). This isolates how much of the
+cross-cluster hit-rate gap is "we never tried the right threshold" vs. a
+genuine ranking failure -- it is a diagnostic upper bound (a deployment
+without retraining would not have a held-out cluster's own true labels),
+not a proposed deployment procedure.
 
 Run from the repository root:
     PYTHONPATH=src python scripts/evaluate_real_policies.py
+    PYTHONPATH=src python scripts/evaluate_real_policies.py --byte-proxy
+    PYTHONPATH=src python scripts/evaluate_real_policies.py --window 50000
+    PYTHONPATH=src python scripts/evaluate_real_policies.py --calibrate \\
+        --out results/real_trace/real_policy_evaluation_calibrated.csv
 """
+from __future__ import annotations
+
+import argparse
 import itertools
-import json
+import os
 import time
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-import torch
-from torch import nn
 
 from cache_research.core import (
     FrequencyThreshold,
     LRUCache,
     Metrics,
+    Request,
     always_admit,
-    extract_features,
+    size_threshold,
     step,
 )
+from cache_research.learned import (
+    LearnedAdmissionPolicy,
+    calibrate_utility_threshold,
+    fit_real_scales,
+    load_mlp_checkpoint,
+    predict_consequences,
+)
 from cache_research.real_trace import iter_requests
-from cache_research.core import Request
 
-TRACE_ROOT = Path("/scratch/engin_root/engin1/srikrish/sys-admit/twitter_traces/sample100")
+TRACE_ROOT = Path(os.environ.get(
+    "TWITTER_TRACE_ROOT",
+    "/scratch/engin_root/engin1/srikrish/sys-admit/twitter_traces/sample100",
+))
 CHECKPOINT_PATH = Path("models/mlp_real_multioutput_v1.pt")
 CLUSTER3_LABELS = Path("results/real_trace/cluster3_horizon500.csv")
 OUT_DIR = Path("results/real_trace")
 
-WINDOW = 15_000  # deliberately small -- see SCOPE NOTE above
-
 CLUSTERS = [
-    {"name": "cluster3", "path": TRACE_ROOT / "cluster3.oracleGeneral.sample100.zst", "capacity": 12673},
-    {"name": "cluster10", "path": TRACE_ROOT / "cluster10.oracleGeneral.sample100.zst", "capacity": 55068},
-    # Intermediate cluster on both churn and object-size diversity -- see
-    # docs/decision_log.md. Capacity matches the one used for its own
-    # counterfactual-label generation run, same convention as cluster3/10.
-    {"name": "cluster45", "path": TRACE_ROOT / "cluster45.oracleGeneral.sample100.zst", "capacity": 96548},
+    {
+        "name": "cluster3",
+        "path": TRACE_ROOT / "cluster3.oracleGeneral.sample100.zst",
+        "capacity": 12673,
+        "labels": CLUSTER3_LABELS,
+    },
+    {
+        "name": "cluster10",
+        "path": TRACE_ROOT / "cluster10.oracleGeneral.sample100.zst",
+        "capacity": 55068,
+        "labels": Path("results/real_trace/cluster10_horizon500_budget.csv"),
+    },
+    {
+        "name": "cluster45",
+        "path": TRACE_ROOT / "cluster45.oracleGeneral.sample100.zst",
+        "capacity": 96548,
+        "labels": Path("results/real_trace/cluster45_horizon500.csv"),
+    },
 ]
 
-TARGETS = ["net_hit_benefit", "net_byte_hit_benefit"]
 PREFERENCES = {"hits": (1.0, 0.0), "bytes": (0.0, 1.0), "balanced": (0.5, 0.5)}
-WRITE_WEIGHTS = (0.0, 1.0)  # scoped down from synthetic's 5-point sweep
-
-
-def load_model(path):
-    checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    if checkpoint["target_names"] != TARGETS:
-        raise ValueError("Expected shared model with hit and byte-hit outputs")
-    model = nn.Sequential(
-        nn.Linear(checkpoint["input_dim"], checkpoint["hidden_dim"]),
-        nn.ReLU(),
-        nn.Linear(checkpoint["hidden_dim"], checkpoint["output_dim"]),
-    )
-    model.load_state_dict(checkpoint["model_state_dict"])
-    model.eval()
-    return model, checkpoint
-
-
-def fit_real_scales(labels_csv: Path) -> dict:
-    """Utility-weight scales fit on cluster3's own labels (the training
-    cluster), mirroring how scales.json was fit on TRAIN-only synthetic
-    data -- but in real units, since this model was trained on real labels."""
-    df = pd.read_csv(labels_csv)
-    h = df["net_hit_benefit"].to_numpy(dtype=float)
-    b = df["net_byte_hit_benefit"].to_numpy(dtype=float)
-    s = df["object_size"].to_numpy(dtype=float)
-    return {
-        "hits_rms": float(np.sqrt(np.mean(h ** 2))),
-        "bytes_rms": float(np.sqrt(np.mean(b ** 2))),
-        "write_mean_size": float(s.mean()),
-    }
-
-
-class LearnedAdmission:
-    """Frozen MLP admission policy with configurable objective weights."""
-
-    def __init__(self, model, checkpoint, scales, hit_weight, byte_weight, write_weight):
-        self.model = model
-        self.features = checkpoint["feature_names"]
-        self.mean = np.asarray(checkpoint["mean"], dtype=np.float32)
-        self.std = np.asarray(checkpoint["std"], dtype=np.float32)
-        self.target_mean = np.asarray(checkpoint["target_mean"], dtype=np.float32)
-        self.target_std = np.asarray(checkpoint["target_std"], dtype=np.float32)
-        self.scales = scales
-        self.hit_weight = hit_weight
-        self.byte_weight = byte_weight
-        self.write_weight = write_weight
-        self.history = []
-        self.decisions = 0
-        self.accepted = 0
-
-    def observe(self, request):
-        self.history.append(request)
-
-    def __call__(self, cache, request):
-        self.decisions += 1
-        features = extract_features(cache, request, self.history[:-1]).as_dict()
-        x = np.array([features[name] for name in self.features], dtype=np.float32)
-        x = torch.from_numpy((x - self.mean) / self.std)
-        with torch.no_grad():
-            normalized = self.model(x).numpy()
-        predicted = normalized * self.target_std + self.target_mean
-        hit_benefit, byte_benefit = predicted
-        utility = (
-            self.hit_weight * float(hit_benefit) / self.scales["hits_rms"]
-            + self.byte_weight * float(byte_benefit) / self.scales["bytes_rms"]
-            - self.write_weight * request.size / self.scales["write_mean_size"]
-        )
-        decision = bool(utility > 0 and request.size <= cache.capacity)
-        self.accepted += decision
-        return decision
+WRITE_WEIGHTS = (0.0, 1.0)
+FREQUENCY_KS = (1, 2, 3, 4, 5)
+SIZE_PERCENTILES = (25, 50, 75)
 
 
 def replay(trace, capacity, policy):
@@ -155,44 +111,129 @@ def replay(trace, capacity, policy):
     }
 
 
+def size_baselines_for_trace(trace):
+    sizes = np.array([r.size for r in trace], dtype=float)
+    baselines = []
+    seen = set()
+    for p in SIZE_PERCENTILES:
+        t = int(np.percentile(sizes, p))
+        if t in seen:
+            continue
+        seen.add(t)
+        baselines.append((f"size_p{p}_{t}", size_threshold(t)))
+    return baselines
+
+
+def oracle_taus_for_cluster(labels_csv, checkpoint, model, scales, byte_proxy):
+    """Diagnostic-only per-cluster thresholds (Finding 26, Diagnostic 2):
+    calibrate utility_threshold against THIS cluster's own true labels, one
+    tau per (preference, write_weight). Isolates "wrong threshold" from
+    "wrong ranking" -- not a deployable procedure (a real deployment would
+    not have a held-out cluster's own true labels available)."""
+    df = pd.read_csv(labels_csv)
+    feature_names = checkpoint["feature_names"]
+    X = df[feature_names].to_numpy(dtype=np.float32)
+    h_pred, b_pred_model = predict_consequences(checkpoint, model, X)
+    s = df["object_size"].to_numpy(dtype=float)
+    b_pred = h_pred * s if byte_proxy else b_pred_model
+    h_true = df["net_hit_benefit"].to_numpy(dtype=float)
+    b_true = df["net_byte_hit_benefit"].to_numpy(dtype=float)
+
+    taus = {}
+    for preference, write_weight in itertools.product(PREFERENCES, WRITE_WEIGHTS):
+        hit_w, byte_w = PREFERENCES[preference]
+        u_true = (
+            hit_w * h_true / scales["hits_rms"]
+            + byte_w * b_true / scales["bytes_rms"]
+            - write_weight * s / scales["write_mean_size"]
+        )
+        u_pred = (
+            hit_w * h_pred / scales["hits_rms"]
+            + byte_w * b_pred / scales["bytes_rms"]
+            - write_weight * s / scales["write_mean_size"]
+        )
+        taus[(preference, write_weight)] = calibrate_utility_threshold(u_pred, u_true)
+    return taus
+
+
 def main():
-    model, checkpoint = load_model(CHECKPOINT_PATH)
-    scales = fit_real_scales(CLUSTER3_LABELS)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--window", type=int, default=15_000)
+    parser.add_argument("--byte-proxy", action="store_true")
+    parser.add_argument(
+        "--calibrate", action="store_true",
+        help=(
+            "Diagnostic only (Finding 26): use a per-cluster oracle-"
+            "calibrated utility_threshold instead of the 0.0 this script "
+            "has always used. Isolates threshold-choice failures from "
+            "ranking failures; not a deployable no-retrain procedure."
+        ),
+    )
+    parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT_PATH)
+    parser.add_argument("--labels", type=Path, default=CLUSTER3_LABELS)
+    parser.add_argument("--out", type=Path, default=OUT_DIR / "real_policy_evaluation.csv")
+    args = parser.parse_args()
+
+    model, checkpoint = load_mlp_checkpoint(args.checkpoint)
+    scales = fit_real_scales(args.labels)
     print(f"Real-data utility scales (fit on cluster3): {scales}")
+    print(f"byte_proxy={args.byte_proxy} window={args.window} calibrate={args.calibrate}")
 
     records = []
     for cfg in CLUSTERS:
-        print(f"\n=== {cfg['name']} (window={WINDOW}) ===", flush=True)
+        print(f"\n=== {cfg['name']} (window={args.window}) ===", flush=True)
         trace = [
             Request(key=str(oid), size=size)
-            for oid, size in iter_requests(cfg["path"], max_records=WINDOW)
+            for oid, size in iter_requests(cfg["path"], max_records=args.window)
         ]
-        common = {"cluster": cfg["name"], "capacity": cfg["capacity"]}
+        common = {"cluster": cfg["name"], "capacity": cfg["capacity"], "byte_proxy": args.byte_proxy}
 
-        for name, policy in (("always_admit", always_admit), ("frequency_3", FrequencyThreshold(3))):
+        taus = {}
+        if args.calibrate:
+            taus = oracle_taus_for_cluster(cfg["labels"], checkpoint, model, scales, args.byte_proxy)
+            print(f"  oracle taus: { {k: round(v, 4) for k, v in taus.items()} }", flush=True)
+
+        baselines = [("always_admit", always_admit)]
+        baselines += [(f"frequency_{k}", FrequencyThreshold(k)) for k in FREQUENCY_KS]
+        baselines += size_baselines_for_trace(trace)
+
+        for name, policy in baselines:
             outcome = replay(trace, cfg["capacity"], policy)
-            print(f"  {name}: hit_rate={outcome['hit_rate']:.4f} byte_hit_rate={outcome['byte_hit_rate']:.4f} "
-                  f"write_ratio={outcome['admitted_bytes_per_requested_byte']:.4f} "
-                  f"({outcome['elapsed_seconds']:.1f}s)", flush=True)
+            print(
+                f"  {name}: hit_rate={outcome['hit_rate']:.4f} "
+                f"byte_hit_rate={outcome['byte_hit_rate']:.4f} "
+                f"write_ratio={outcome['admitted_bytes_per_requested_byte']:.4f} "
+                f"({outcome['elapsed_seconds']:.1f}s)",
+                flush=True,
+            )
             records.append({**common, "policy": name, "preference": "", "write_weight": None, **outcome})
 
         for preference, write_weight in itertools.product(PREFERENCES, WRITE_WEIGHTS):
             hit_weight, byte_weight = PREFERENCES[preference]
-            policy = LearnedAdmission(model, checkpoint, scales, hit_weight, byte_weight, write_weight)
+            tau = taus.get((preference, write_weight), 0.0)
+            policy = LearnedAdmissionPolicy(
+                model, checkpoint, scales, hit_weight, byte_weight, write_weight,
+                byte_proxy=args.byte_proxy,
+                utility_threshold=tau,
+            )
             outcome = replay(trace, cfg["capacity"], policy)
-            print(f"  learned[{preference}, ww={write_weight}]: hit_rate={outcome['hit_rate']:.4f} "
-                  f"byte_hit_rate={outcome['byte_hit_rate']:.4f} "
-                  f"write_ratio={outcome['admitted_bytes_per_requested_byte']:.4f} "
-                  f"({outcome['elapsed_seconds']:.1f}s)", flush=True)
+            print(
+                f"  learned[{preference}, ww={write_weight}, tau={tau:.4f}]: "
+                f"hit_rate={outcome['hit_rate']:.4f} "
+                f"byte_hit_rate={outcome['byte_hit_rate']:.4f} "
+                f"write_ratio={outcome['admitted_bytes_per_requested_byte']:.4f} "
+                f"({outcome['elapsed_seconds']:.1f}s)",
+                flush=True,
+            )
             records.append({
                 **common, "policy": "learned", "preference": preference,
-                "write_weight": write_weight, **outcome,
+                "write_weight": write_weight, "calibrated": args.calibrate,
+                "utility_threshold": tau, **outcome,
             })
 
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = OUT_DIR / "real_policy_evaluation.csv"
-    pd.DataFrame(records).to_csv(out_path, index=False)
-    print(f"\nWrote {out_path}")
+    args.out.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(records).to_csv(args.out, index=False)
+    print(f"\nWrote {args.out}")
 
 
 if __name__ == "__main__":
