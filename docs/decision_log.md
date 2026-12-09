@@ -1200,17 +1200,18 @@ puzzles:**
   outlier-vs-bulk ranking task -- not cluster45's harder, continuous one,
   even though cluster45's true relationship is if anything cleaner
   (Diagnostic #4).
-- ~~PINNED: pool multiple training clusters~~ -- **IN PROGRESS (Finding
-  31).** Decided with the user: pool cluster3+cluster45 now (no new label
-  generation needed, same-day feasible) rather than generate a fresh 4th
-  cluster (would preserve two held-out clusters for RQ3 but costs
-  hours-to-days per Finding 7). `scripts/train_real_pooled.py` and
-  `slurm/train_real_pooled.sbatch` written; **awaiting a Great Lakes run**
-  of `sbatch slurm/train_real_pooled.sbatch` before any results exist to
-  discuss. Trade-off tracked explicitly: cluster10 is now the sole
-  held-out cluster for RQ3 (down from two) -- restoring two held-out
-  clusters via a fresh cluster's labels remains a legitimate follow-up
-  if there's time after the freeze.
+- ~~PINNED: pool multiple training clusters~~ -- **RUN, result is
+  genuinely mixed (Finding 32).** Real partial win for B/C (cluster45's
+  hit-rate gap nearly closes, 0.457->0.472 vs. baseline 0.4735; bytes
+  hit-rate improves substantially, 0.298->0.448) at a modest real cost to
+  cluster3's own fit (0.711->0.689, still beats baseline). A's degenerate
+  cluster10 policy behavior is **unchanged** despite a dramatic AUC swing
+  (0.056->0.9993) that does not survive contact with the actual
+  threshold=0 decision (`pred_admit_pct`=100% either way) -- flag this
+  precisely in the report, don't let the AUC number imply a fix that
+  didn't happen at the policy level. Restoring two held-out clusters via
+  a fresh cluster's labels remains a legitimate follow-up if there's time
+  after the freeze; not pursued further today.
 ~~D. Byte-proxy decision~~ -- **DECIDED (Finding 29): do not recommend it.**
   Already defaults to off in every script; decision is to keep it that
   way and not suggest enabling it in the report, given it was a
@@ -1772,6 +1773,77 @@ numbers -- particularly cluster10's byte/hit AUC and hit rate, and
 cluster45's own in-sample fit (no longer a transfer test, but useful to
 confirm the model actually learned the stronger size-byte relationship
 it was pooled in for).
+
+### Finding 32: pooled-training result is real but genuinely mixed -- B/C partially fixed at the policy level, A's degenerate behavior unchanged despite a dramatic (and likely cosmetic) AUC swing, cluster3 pays a modest cost
+
+Comparing the pooled model (`mlp_real_multioutput_pooled_v1.pt`, trained on
+cluster3+cluster45) against the single-cluster baseline (Finding 24), at
+`ww=0`:
+
+| cluster | metric | baseline (best tuned) | single-cluster model | pooled model |
+|---|---|---:|---:|---:|
+| cluster3 | hit_rate (hits) | 0.645 | 0.711 | 0.689 |
+| cluster3 | hit-benefit AUC | -- | 0.676 | 0.632 |
+| cluster3 | byte-benefit AUC | -- | 0.689 | 0.588 |
+| cluster10 | hit_rate (hits) | 0.500 | 0.500 (degenerate) | 0.500 (degenerate, **unchanged**) |
+| cluster10 | hit-benefit AUC | -- | 0.056 | **0.9993** |
+| cluster10 | hit_rate (bytes) | 0.500 | 0.115 | 0.480 |
+| cluster10 | byte-benefit AUC | -- | 0.970 | 0.876 |
+| cluster45 | hit_rate (hits) | 0.4735 | 0.4574 | **0.472 (gap nearly closed)** |
+| cluster45 | hit-benefit AUC | -- | 0.675 | 0.738 |
+| cluster45 | hit_rate (bytes) | 0.4735 | 0.298 | **0.448 (much closer)** |
+| cluster45 | byte-benefit AUC (nonzero) | -- | 0.597 (0.494) | 0.530 (**0.278, worse**) |
+
+**B is essentially closed**: cluster45's hit-rate gap narrows from 3.5%
+relative to ~0.3% relative, consistent with Finding 28's B diagnosis
+(correctly-signed, undersized relationship -- pooling gave the shared
+representation more exposure to cluster45's own signal). **C improves
+substantially at the policy level** (bytes hit-rate 0.298 -> 0.448) --
+*despite* the underlying byte-benefit AUC getting *worse*, not better
+(0.597 -> 0.530 all-rows, 0.494 -> 0.278 nonzero -- a real decline, not
+noise). This is the same AUC/policy-outcome disconnect Finding 28 already
+established with the oracle-calibration experiment, recurring here in the
+opposite (favorable) direction: decision-level AUC and end-to-end
+live-replay hit rate are measuring different things, and this cuts both
+ways, not just toward "calibration backfires."
+
+**A is NOT fixed at the policy level, despite a dramatic AUC change that
+could easily be mistaken for a fix.** cluster10's hit-benefit AUC jumps
+from 0.056 (strongly backwards) to 0.9993 (near-perfect) -- but
+`pred_admit_pct` at `tau=0` is **100.0% for every preference on
+cluster10** (same degenerate "admit everything" as the single-cluster
+model), and the live policy replay confirms it: `learned[hits,ww=0]` on
+cluster10 is still exactly 0.5001 with `accepted_decision_rate=1.0`,
+identical to the baseline model. **AUC measures relative ranking, not
+absolute calibration** -- a model whose raw outputs are uniformly
+positive scores a perfect AUC (ranking is still well-ordered) while still
+admitting everything at any zero-centered threshold. The 0.056 -> 0.9993
+swing is real and worth understanding (plausible mechanism: pooling
+changes the `historical_frequency` normalization basis -- pooled
+mean/std is 84.83/487.50 vs. cluster3-alone's 287.19/871.25, and
+cluster45's own frequency-hit-benefit correlation is near-zero, so
+pooling likely pulled the net learned frequency-weight toward something
+small-or-negative that happens to rank cluster10's binary structure
+correctly by coincidence of composition, not by learning cluster10's
+dynamics, which the model never saw) -- but it should be reported as a
+striking number that did not fix the thing that actually matters
+(the policy), not as "A is resolved."
+
+**cluster3 pays a real, modest cost.** Hit rate declines 0.711 -> 0.689
+(still clearly beats the baseline's 0.645, by a smaller margin); both
+AUCs decline (0.676 -> 0.632, 0.689 -> 0.588). Expected: a 770-parameter
+shared model fitting two more-different distributions (cluster3's
+concentrated/heavy-tailed workload vs. cluster45's own profile) has less
+room to specialize on either -- a genuine multi-task trade-off, not a
+bug.
+
+**Overall verdict, to report honestly rather than rounded up or down:**
+pooled training is a real, partial win for the problem it specifically
+targeted (B/C's underfit size-sensitivity), a non-fix dressed as a
+dramatic number for A, and a real but modest cost to the training
+cluster's own fit. Not "pooling solves generalization" and not "pooling
+doesn't help" -- both would overclaim in a direction the numbers don't
+support.
 
 ## Open questions / next steps
 
