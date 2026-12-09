@@ -1926,6 +1926,143 @@ that don't touch any existing MLP results. Pull back
 `real_policy_evaluation_gbdt.csv` for comparison against Finding 24's
 MLP numbers.
 
+### Finding 34: GBDT results in -- a near mirror-image AUC swap on cluster10, a real small win on cluster3, B unmoved, and a measured ~12x inference-cost increase
+
+Comparing the GBDT (`gbdt_real_multioutput_v1.joblib`, cluster3-only
+training, same held-out discipline as the MLP) against the MLP baseline
+(Finding 24):
+
+| cluster | target | MLP AUC (all) | GBDT AUC (all) |
+|---|---|---:|---:|
+| cluster3 (train) | hit | 0.676 | **0.744** |
+| cluster3 (train) | byte | 0.689 | **0.719** |
+| cluster10 (held-out) | hit | **0.056** (backwards) | **0.977** (near-perfect) |
+| cluster10 (held-out) | byte | **0.970** (near-perfect) | **0.126** (backwards) |
+| cluster45 (held-out) | hit | 0.675 | 0.692 |
+| cluster45 (held-out) | byte | 0.597 | 0.463 (now below random) |
+
+**cluster10's AUC pattern flips almost exactly, target for target.** The
+MLP's hit-benefit was catastrophically backwards and its byte-benefit was
+excellent; GBDT's hit-benefit is now excellent and its byte-benefit is
+backwards. Plausible mechanism, explicitly NOT yet confirmed (would need
+a feature-importance run, see below): GBDT trains the two targets as
+fully independent boosters -- no shared trunk, so no leakage either way
+(unlike the MLP's shared hidden layer, Finding 28). cluster3's own
+byte-benefit target has no single feature correlating above 0.04 with it
+(Finding 26's table) -- the weakest, least-structured target on the
+training cluster -- so an independent byte-GBDT has the least reliable
+raw-feature structure to learn from and may be relying on noisier,
+less-transferable splits. cluster3's hit-benefit target, by contrast, has
+a real (if small, ~28,500-row) elevated-value region at the very bottom
+of its own frequency range (Finding 26's bucket table: freq in [0,3] ->
++0.137, a genuine "brand-new-object" bump on cluster3 itself) that a
+tree's piecewise splits can resolve far more precisely than the MLP's
+smooth, globally-fit weight -- and that split direction happens to match
+cluster10's binary first-sighting structure. **This is a hypothesis, not
+a confirmed mechanism** -- flagged as the natural next diagnostic
+(permutation importance via `sklearn.inspection.permutation_importance`,
+analogous to Diagnostic #3's closed-form sensitivity for the MLP) before
+treating it as settled.
+
+**The AUC/policy-outcome disconnect (Finding 28) recurs, even more
+starkly.** `real_policy_evaluation_gbdt.csv`:
+- cluster10 `hits,ww=0`: still exactly 0.5001 hit rate,
+  `accepted_decision_rate=1.0` -- **fully degenerate, identical to the
+  MLP**, despite AUC jumping from 0.056 to 0.977. Same lesson as Finding
+  28/32: AUC measures ranking, not whether the raw threshold=0 decision
+  is well-calibrated.
+- cluster10 `bytes,ww=0`: hit rate 0.1145 (GBDT) vs. 0.115 (MLP) --
+  **nearly identical outcomes** despite wildly different AUCs (0.126 vs.
+  0.970) *and* wildly different admission rates (`accepted_decision_rate`
+  0.545 vs. 0.130 -- GBDT admits 4.2x more of the traffic, yet lands on
+  almost the same hit rate). Not explained by "both models converge on
+  the same admit/reject set" -- they clearly don't. Left as an open,
+  not-fully-explained observation: on this specific workload (near-2-
+  requests-per-object, Finding 2), aggregate hit rate may be less
+  sensitive to which exact objects are chosen than to coarser structural
+  properties of the workload itself -- directly the kind of distinction
+  CLAUDE.md Section 8 warns to keep clear ("a predictor's per-object
+  estimates" vs. "aggregate cache performance over a full trace").
+- cluster45 `bytes,ww=0`: 0.2985 (GBDT) vs. 0.298 (MLP) -- same pattern,
+  nearly identical policy outcome despite different AUCs (0.463 vs.
+  0.597).
+
+**Real, modest win: cluster3's own in-sample policy performance improves**
+(`learned[hits,ww=0]` hit rate 0.7202 vs. the MLP's 0.7107) -- the first
+result this session where GBDT cleanly beats the MLP outright rather than
+trading one failure mode for another.
+
+**B is unmoved by the architecture change** (cluster45 `hits,ww=0`:
+0.4569 GBDT vs. 0.4574 MLP, both a close-miss against the 0.4735
+baseline). Consistent with B being a training-*data* signal-strength
+issue (confirmed fixable by pooling, Finding 32) rather than a model-
+*capacity* issue -- switching architecture alone, holding training data
+fixed, does not touch it.
+
+**Inference cost, measured, not estimated: ~12x slower than the MLP per
+decision.** Same exact replay config (cluster3, `hits`, `ww=0`, 15,000
+requests): MLP `elapsed_seconds=0.394`, GBDT `elapsed_seconds=4.758`.
+Confirms the caveat flagged before running (Finding 33) -- tree-ensemble
+`.predict()` genuinely costs more per call than the MLP's two matrix
+multiplies. Still entirely tractable at this scale (under 17s for any
+single config tested); would matter at production scale and is exactly
+the kind of overhead the deployment literature (Finding 18) says to
+amortize/move off the critical path, not a reason to discard the
+architecture on cost grounds alone.
+
+**Recommended next step before moving to MMoE**: a cheap permutation-
+importance run (needs Great Lakes/sklearn, not yet written) to confirm
+or refute the leakage-vs-independent-structure hypothesis above directly,
+the same way Diagnostic #3 confirmed the MLP's mechanism from its actual
+weights rather than inferring it from correlations alone.
+
+### Finding 35: GBDT mechanism diagnostic written -- permutation importance (per cluster) + partial dependence, awaiting a Great Lakes run
+
+User explicitly wants the GBDT investigation seen through to a real
+mechanistic understanding, not just the numbers from Finding 34 -- "it's
+important to understand and see this entire project through."
+
+`scripts/analyze_gbdt_importance.py` (new), two complementary checks:
+
+1. **Permutation importance, scored by AUC** (`sklearn.inspection.permutation_importance`
+   with a custom scorer wrapping `sklearn.metrics.roc_auc_score` on
+   `(target > 0)` vs. predicted value -- consistent with every other AUC
+   number in this project, not a different metric). Computed
+   **separately on each cluster's own rows** -- this is the GBDT analog
+   of Diagnostic #3's per-cluster "effective swing" for the MLP (Finding
+   27/28), just via permutation rather than a closed-form Jacobian, since
+   a tree ensemble has no equivalent closed form. Directly tests whether
+   the hit-benefit model's accuracy on cluster10 really depends on
+   `historical_frequency` (supporting the "fine low-end split" hypothesis)
+   and whether the byte-benefit model's failure there traces to leaning
+   on features that are structurally dead on cluster10 (`eviction_victim_bytes`/
+   `eviction_victim_frequency`, exactly 0.0 for every cluster10 row per
+   Finding 26).
+2. **Partial dependence**, zoomed into the low range for
+   `historical_frequency` on the hit-benefit model (`percentiles=(0.0, 0.02)`
+   against cluster3's own distribution) and across the full range for
+   `object_size` on the byte-benefit model. Shows the actual learned
+   *shape*, not just an importance ranking -- directly checks whether the
+   hit-benefit model really does spike at `historical_frequency==0` the
+   way Finding 34's hypothesis predicts (a real, if small, ~28,500-row
+   "brand-new-object" effect on cluster3 itself, per Finding 26's bucket
+   table), or whether that hypothesis is wrong and something else
+   explains the AUC swap.
+
+**Great Lakes run plan:**
+
+```
+sbatch slurm/analyze_gbdt_importance.sbatch
+```
+
+Reads the existing GBDT checkpoint and the three label CSVs already in
+the repo -- no retraining, no raw trace access needed. Time budget (1h)
+is generous and uncertain (permutation importance on cluster10's 499,487
+rows x 9 features x 10 repeats x 2 targets, exact cost not yet measured
+-- tune down once known). Pull back
+`results/real_trace/gbdt_permutation_importance.csv` and
+`results/real_trace/gbdt_partial_dependence.csv` for review.
+
 ## Open questions / next steps
 
 - ~~Switch-collapse (Finding 20.4)~~ -- **RESOLVED as a side effect of
