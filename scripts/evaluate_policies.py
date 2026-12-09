@@ -1,17 +1,16 @@
 
-"""Replay validation workloads with a frozen multi-consequence admission MLP.
+"""Replay synthetic workloads with a frozen multi-consequence admission MLP.
 
 Run from repository root:
     PYTHONPATH=src python scripts/evaluate_policies.py --split val
-
-Test data are deliberately unsupported by this exploratory evaluator.
+    PYTHONPATH=src python scripts/evaluate_policies.py --split test \\
+        --output-dir results/policies/test
 """
 
 import argparse
 import itertools
 import json
 import re
-import time
 from pathlib import Path
 
 import numpy as np
@@ -24,16 +23,20 @@ from cache_research.core import (
     LRUCache,
     Metrics,
     always_admit,
-    extract_features,
+    size_threshold,
     step,
 )
+from cache_research.learned import LearnedAdmissionPolicy as LearnedAdmission
 from cache_research.synthetic import generate_zipf_trace
 
 
 STEM = re.compile(
     r"^alpha(?P<alpha>[0-9.]+)_cap(?P<capacity>\d+)_"
-    r"(?P<size_dist>uniform|lognormal)_seed(?P<seed>\d+)$"
+    r"(?P<size_dist>uniform|lognormal)_seed(?P<seed>\d+)"
+    r"(?:_churn(?P<churn_phases>\d+)_oh(?P<one_hit>[0-9.]+))?$"
 )
+EXPECTED_TRACES = {"train": 54, "val": 36, "test": 54}
+FREQUENCY_KS = (1, 2, 3, 4, 5)
 
 TARGETS = [
     "net_hit_benefit",
@@ -71,115 +74,15 @@ def load_model(path):
     return model, checkpoint
 
 
-class LearnedAdmission:
-    """Frozen MLP admission policy with configurable objective weights."""
-
-    def __init__(
-        self,
-        model,
-        checkpoint,
-        scales,
-        hit_weight,
-        byte_weight,
-        write_weight,
-    ):
-        self.model = model
-
-        self.features = checkpoint["feature_names"]
-
-        self.mean = np.asarray(
-            checkpoint["mean"],
-            dtype=np.float32,
-        )
-        self.std = np.asarray(
-            checkpoint["std"],
-            dtype=np.float32,
-        )
-
-        self.target_mean = np.asarray(
-            checkpoint["target_mean"],
-            dtype=np.float32,
-        )
-        self.target_std = np.asarray(
-            checkpoint["target_std"],
-            dtype=np.float32,
-        )
-
-        self.scales = scales
-
-        self.hit_weight = hit_weight
-        self.byte_weight = byte_weight
-        self.write_weight = write_weight
-
-        self.history = []
-
-        self.decisions = 0
-        self.accepted = 0
-        self.inference_seconds = 0.0
-
-    def observe(self, request):
-        # step() calls observe() on every request, including hits.
-        self.history.append(request)
-
-    def __call__(self, cache, request):
-        self.decisions += 1
-
-        # The current request was already passed to observe().
-        # Exclude it from historical features.
-        features = extract_features(
-            cache,
-            request,
-            self.history[:-1],
-        ).as_dict()
-
-        x = np.array(
-            [features[name] for name in self.features],
-            dtype=np.float32,
-        )
-
-        x = torch.from_numpy(
-            (x - self.mean) / self.std
-        )
-
-        begin = time.perf_counter()
-
-        with torch.no_grad():
-            normalized = self.model(x).numpy()
-
-        self.inference_seconds += (
-            time.perf_counter() - begin
-        )
-
-        # Recover original units before computing utility.
-        predicted = (
-            normalized * self.target_std
-            + self.target_mean
-        )
-
-        hit_benefit, byte_benefit = predicted
-
-        utility = (
-            self.hit_weight
-            * float(hit_benefit)
-            / self.scales["hits_rms"]
-
-            + self.byte_weight
-            * float(byte_benefit)
-            / self.scales["bytes_rms"]
-
-            - self.write_weight
-            * request.size
-            / self.scales["write_mean_size"]
-        )
-
-        decision = bool(
-            utility > 0
-            and request.size <= cache.capacity
-        )
-
-        self.accepted += decision
-
-        return decision
+# LearnedAdmission == cache_research.learned.LearnedAdmissionPolicy (aliased
+# on import above). This used to be a local class that called
+# extract_features() -- an O(n) full-history scan -- on every cache miss;
+# that duplicate path was never updated when the real-trace scripts moved to
+# the O(1) FeatureTracker (decision_log.md Finding 20.1), which is why this
+# script's learned-policy sweep was ~1.1 min/trace and timed out at the
+# default Slurm walltime (Finding 22, item 4). The shared class already
+# implements the pending-request buffering step()'s observe-then-call
+# ordering needs for a tracker-based policy; no new logic required here.
 
 
 def parse_trace(path):
@@ -195,6 +98,9 @@ def parse_trace(path):
     config["alpha"] = float(config["alpha"])
     config["capacity"] = int(config["capacity"])
     config["seed"] = int(config["seed"])
+    config["churn_phases"] = int(config["churn_phases"] or 1)
+    config["one_hit_fraction"] = float(config["one_hit"] or 0.0)
+    config.pop("one_hit", None)
 
     return config
 
@@ -242,9 +148,9 @@ def main():
 
     parser.add_argument(
         "--split",
-        choices=["val"],
+        choices=["val", "test"],
         default="val",
-        help="Only validation is supported during policy development",
+        help="val for development; test for held-out final numbers",
     )
 
     parser.add_argument(
@@ -268,7 +174,8 @@ def main():
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path("results/policies/val"),
+        default=None,
+        help="Defaults to results/policies/{split}",
     )
 
     parser.add_argument(
@@ -293,6 +200,8 @@ def main():
     )
 
     args = parser.parse_args()
+    if args.output_dir is None:
+        args.output_dir = Path(f"results/policies/{args.split}")
 
     if args.max_traces is not None and args.max_traces < 1:
         parser.error("--max-traces must be positive")
@@ -323,7 +232,7 @@ def main():
     model, checkpoint = load_model(args.checkpoint)
 
     # -------------------------------------------------------
-    # Discover validation traces
+    # Discover traces for the requested split
     # -------------------------------------------------------
 
     paths = sorted(
@@ -332,12 +241,13 @@ def main():
 
     if not paths:
         raise FileNotFoundError(
-            f"No validation CSVs under {args.data_root / args.split}"
+            f"No CSVs under {args.data_root / args.split}"
         )
 
-    if args.max_traces is None and len(paths) != 36:
+    expected = EXPECTED_TRACES[args.split]
+    if args.max_traces is None and len(paths) != expected:
         raise ValueError(
-            f"Expected 36 validation traces, got {len(paths)}"
+            f"Expected {expected} {args.split} traces, got {len(paths)}"
         )
 
     if args.max_traces:
@@ -376,12 +286,20 @@ def main():
         )
 
         if (
-            metadata.get("split") != "val"
+            metadata.get("split") != args.split
+            or metadata.get("alpha") != cfg["alpha"]
+            or metadata.get("capacity") != cfg["capacity"]
+            or metadata.get("size_dist") != cfg["size_dist"]
             or metadata.get("seed") != cfg["seed"]
         ):
             raise ValueError(
                 f"Invalid metadata for {path.name}"
             )
+
+        churn_phases = int(metadata.get("churn_phases", cfg["churn_phases"]))
+        one_hit_fraction = float(
+            metadata.get("one_hit_fraction", cfg["one_hit_fraction"])
+        )
 
         # Recreate the complete original request stream.
         trace = generate_zipf_trace(
@@ -390,21 +308,31 @@ def main():
             zipf_alpha=cfg["alpha"],
             size_dist=cfg["size_dist"],
             seed=cfg["seed"],
+            churn_phases=churn_phases,
+            one_hit_fraction=one_hit_fraction,
         )
 
         common = {
             "trace": path.stem,
             **cfg,
+            "churn_phases": churn_phases,
+            "one_hit_fraction": one_hit_fraction,
         }
 
         # ---------------------------------------------------
-        # Reference admission policies
+        # Reference admission policies (tuned frequency/size)
         # ---------------------------------------------------
 
-        for name, policy in (
-            ("always_admit", always_admit),
-            ("frequency_3", FrequencyThreshold(3)),
-        ):
+        baselines = [("always_admit", always_admit)]
+        baselines += [
+            (f"frequency_{k}", FrequencyThreshold(k)) for k in FREQUENCY_KS
+        ]
+        sizes = [request.size for request in trace]
+        for pct in (25, 50, 75):
+            threshold = int(sorted(sizes)[max(0, int(len(sizes) * pct / 100) - 1)])
+            baselines.append((f"size_p{pct}_{threshold}", size_threshold(threshold)))
+
+        for name, policy in baselines:
             outcome = replay(
                 trace,
                 cfg["capacity"],
@@ -523,8 +451,9 @@ def main():
         "write_weights": args.write_weights,
         "traces": len(paths),
         "note": (
-            "Exploratory validation replay, "
-            "not held-out test performance"
+            "Held-out synthetic test replay"
+            if args.split == "test"
+            else "Validation replay for development comparisons"
         ),
     }
 

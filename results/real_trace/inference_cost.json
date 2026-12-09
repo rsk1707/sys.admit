@@ -1,0 +1,111 @@
+{
+  "torch_model_latency_us": {
+    "mean_us": 36.364493519067764,
+    "median_us": 37.338584661483765,
+    "p99_us": 47.05419763922691,
+    "repeats": 5000
+  },
+  "numpy_model_latency_us": {
+    "mean_us": 5.818121135234833,
+    "median_us": 5.790963768959045,
+    "p99_us": 5.980953574180603,
+    "repeats": 5000
+  },
+  "model_memory": {
+    "param_count": 770,
+    "param_bytes": 3080,
+    "normalization_bytes": 88,
+    "total_memory_bytes": 3168,
+    "checkpoint_file_bytes": 7533
+  },
+  "extract_features_scaling_ms": [
+    {
+      "history_length": 1000,
+      "ms_per_call": 0.13934973999857903,
+      "repeats": 500,
+      "mode": "scan"
+    },
+    {
+      "history_length": 10000,
+      "ms_per_call": 1.4413093402981758,
+      "repeats": 200,
+      "mode": "scan"
+    },
+    {
+      "history_length": 50000,
+      "ms_per_call": 8.188037853688002,
+      "repeats": 100,
+      "mode": "scan"
+    },
+    {
+      "history_length": 100000,
+      "ms_per_call": 16.37512020766735,
+      "repeats": 50,
+      "mode": "scan"
+    },
+    {
+      "history_length": 200000,
+      "ms_per_call": 34.47896769891182,
+      "repeats": 30,
+      "mode": "scan"
+    },
+    {
+      "history_length": 500000,
+      "ms_per_call": 93.99822764098644,
+      "repeats": 15,
+      "mode": "scan"
+    },
+    {
+      "history_length": 1000,
+      "ms_per_call": 0.0043828487396240234,
+      "repeats": 500,
+      "mode": "tracker"
+    },
+    {
+      "history_length": 10000,
+      "ms_per_call": 0.0050960201770067215,
+      "repeats": 200,
+      "mode": "tracker"
+    },
+    {
+      "history_length": 50000,
+      "ms_per_call": 0.00512273982167244,
+      "repeats": 100,
+      "mode": "tracker"
+    },
+    {
+      "history_length": 100000,
+      "ms_per_call": 0.005805343389511108,
+      "repeats": 50,
+      "mode": "tracker"
+    },
+    {
+      "history_length": 200000,
+      "ms_per_call": 0.005609914660453796,
+      "repeats": 30,
+      "mode": "tracker"
+    },
+    {
+      "history_length": 500000,
+      "ms_per_call": 0.006645172834396362,
+      "repeats": 15,
+      "mode": "tracker"
+    }
+  ],
+  "replay_decision_latency_us_torch": {
+    "decisions": 9136,
+    "mean_us": 76.83445064223741,
+    "median_us": 71.51253521442413,
+    "p99_us": 95.24449706077573,
+    "max_us": 749.9381899833679,
+    "use_numpy": false
+  },
+  "replay_decision_latency_us_numpy": {
+    "decisions": 9136,
+    "mean_us": 26.704290891539195,
+    "median_us": 26.442110538482666,
+    "p99_us": 32.02538937330245,
+    "max_us": 94.99117732048035,
+    "use_numpy": true
+  }
+}

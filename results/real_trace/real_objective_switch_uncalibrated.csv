@@ -1,0 +1,7 @@
+cluster,run,half,utility_threshold_hits,utility_threshold_bytes,byte_proxy,adaptive,final_utility_threshold,requests,hit_rate,byte_hit_rate,admitted_bytes_per_requested_byte,accepted_decision_rate
+cluster3,hits_only,first_half,0.0,0.0,False,False,0.0,7500,0.6869333333333333,0.4510939553750222,0.12962095284981529,0.6422487223168655
+cluster3,hits_only,second_half,0.0,0.0,False,False,0.0,7500,0.7345333333333334,0.5586523317887736,0.08854228607439894,0.48216976393771976
+cluster3,bytes_only,first_half,0.0,0.0,False,False,0.0,7500,0.6236,0.5818915006876128,0.3016477046467799,0.5961742826780021
+cluster3,bytes_only,second_half,0.0,0.0,False,False,0.0,7500,0.6636,0.5973256034953213,0.24860261615596904,0.4772096710265557
+cluster3,switch_hits_to_bytes,first_half,0.0,0.0,False,False,0.0,7500,0.6869333333333333,0.4510939553750222,0.12962095284981529,0.6422487223168655
+cluster3,switch_hits_to_bytes,second_half,0.0,0.0,False,False,0.0,7500,0.6649333333333334,0.595503919565819,0.24863151413166584,0.4719458814166335

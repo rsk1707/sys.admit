@@ -76,6 +76,18 @@ def main():
     parser.add_argument("--n-objects", type=int, default=1000)
     parser.add_argument("--horizon", type=int, default=100)
     parser.add_argument("--output-root", type=Path, default=Path("dataset/experiments"))
+    parser.add_argument(
+        "--churn-phases",
+        type=int,
+        default=1,
+        help=">1 re-ranks Zipf popularity each phase (Checkpoint 1 churn feedback)",
+    )
+    parser.add_argument(
+        "--one-hit-fraction",
+        type=float,
+        default=0.0,
+        help="Fraction of requests that are unique one-shot objects",
+    )
     args = parser.parse_args()
 
     configs = tasks()
@@ -90,12 +102,18 @@ def main():
         parser.error("Require 0 < horizon < n-requests")
     if args.n_objects <= 0:
         parser.error("--n-objects must be positive")
+    if args.churn_phases < 1:
+        parser.error("--churn-phases must be >= 1")
+    if not 0.0 <= args.one_hit_fraction < 1.0:
+        parser.error("--one-hit-fraction must be in [0, 1)")
 
     cfg = configs[args.task_id]
     outdir = args.output_root / cfg["split"]
     outdir.mkdir(parents=True, exist_ok=True)
     stem = (f"alpha{cfg['alpha']}_cap{cfg['capacity']}_"
             f"{cfg['size_dist']}_seed{cfg['seed']}")
+    if args.churn_phases > 1 or args.one_hit_fraction > 0.0:
+        stem += f"_churn{args.churn_phases}_oh{args.one_hit_fraction:g}"
     csv_path = outdir / f"{stem}.csv"
     metadata_path = outdir / f"{stem}.json"
 
@@ -106,6 +124,8 @@ def main():
         zipf_alpha=cfg["alpha"],
         seed=cfg["seed"],
         size_dist=cfg["size_dist"],
+        churn_phases=args.churn_phases,
+        one_hit_fraction=args.one_hit_fraction,
     )
     n_rows = generate_dataset(
         trace=trace,
@@ -128,6 +148,8 @@ def main():
         "n_requests": args.n_requests,
         "n_objects": args.n_objects,
         "horizon": args.horizon,
+        "churn_phases": args.churn_phases,
+        "one_hit_fraction": args.one_hit_fraction,
         "continuation": "FrequencyThreshold(3)",
         "main_replay_policy": "FrequencyThreshold(3)",
         "csv": str(csv_path),
