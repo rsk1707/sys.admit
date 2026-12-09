@@ -1845,6 +1845,87 @@ cluster's own fit. Not "pooling solves generalization" and not "pooling
 doesn't help" -- both would overclaim in a direction the numbers don't
 support.
 
+### Finding 33: architecture-experimentation phase started -- GBDT implemented, same evaluation pipeline as the MLP, awaiting a Great Lakes run
+
+User request: significant pivot, now on a dedicated branch
+(`rsk-model-experimentation`, `main` already has everything merged and
+stays safe for presentation if nothing here pans out). Menu considered:
+GBDT, MMoE, RL-based, "anything else suitable." Starting with GBDT per
+explicit sequencing ("first GBDT... then MMoE... see where the numbers
+take us").
+
+**Menu assessment, recorded before building anything:**
+- **GBDT**: motivated by Finding 26's specific mechanism -- tree splits
+  operate on raw feature values, not z-scored ones, so cluster10's
+  normalization-crush failure mode cannot recur in the same way. Caveat
+  flagged to the user: sklearn has no mature joint multi-output boosting
+  equivalent to the MLP's shared hidden layer, so two independent
+  per-target boosters also double as the "separate objective-specific
+  models" baseline CLAUDE.md Section 6 calls for -- useful, but it does
+  not test RQ1's "one shared representation" claim.
+- **MMoE**: motivated by Finding 28's mechanism -- shared-trunk
+  interference between hit- and byte-benefit. Keeps RQ1's framing intact
+  (shared experts, per-task gates). Queued as the next step after GBDT.
+- **RL**: flagged a real tension rather than treating it as a drop-in
+  option -- CLAUDE.md explicitly cautions against defaulting to RL, and
+  conventional RL (learning the admit/reject policy directly) would
+  collapse the predict-consequences/decide-separately decomposition that
+  is RQ1's actual point. Recommended a narrower, compatible alternative
+  instead if pursued: a TD/bootstrapped value-estimate as the *training
+  target* (replacing the fixed `horizon=500` counterfactual label),
+  which would directly address the still-unresolved horizon-mismatch
+  limitation (Finding 6/21.C) without abandoning predict-then-decide.
+  Not started; queued after MMoE.
+- **Also suggested**: a hurdle/two-stage model (classify zero vs. nonzero,
+  regress magnitude only on the nonzero part) targeting the 50-62%
+  zero-label structural cap on AUC (Finding 8/15/16). Orthogonal to
+  architecture choice; queued after GBDT/MMoE.
+
+**GBDT implementation:**
+- `src/cache_research/gbdt_model.py` (new): two independent
+  `HistGradientBoostingRegressor`s (one per target, `early_stopping=True`
+  so no manual patience loop needed), no feature normalization at all
+  (deliberately -- this is the whole point of trying it).
+  `GBDTAdmissionPolicy` mirrors `LearnedAdmissionPolicy`'s exact interface
+  (same `FeatureTracker`-based `observe`/`__call__`, same utility
+  formula/scales/byte-proxy/threshold handling) so it drops into the same
+  `step()`/`replay()` machinery with no changes to `core.py`.
+- `scripts/train_real_gbdt.py` (new): identical training data and
+  held-out-cluster discipline as `train_real.py` (cluster3 only, 15% of
+  cluster3's own rows held out, cluster10 AND cluster45 both genuinely
+  unseen) -- isolates the architecture change as the only variable.
+  Saves to `models/gbdt_real_multioutput_v1.joblib` (separate from the
+  MLP's `.pt` checkpoint).
+- `scripts/evaluate_decisions.py` and `scripts/evaluate_real_policies.py`
+  extended with `--model-type {mlp,gbdt}` (default `mlp`, zero behavior
+  change for every existing call site) -- same AUC/match-rate/oracle-tau
+  diagnostics and the same live-replay baselines/calibration logic for
+  both architectures, so GBDT's numbers land in the exact same CSV schema
+  as Findings 24/27/28 and are directly comparable without any manual
+  reconciliation.
+- **Cost caveat, not yet measured**: GBDT's `.predict()` has materially
+  higher per-call overhead than the MLP's NumPy forward pass (tree
+  traversal vs. two matrix multiplies) -- `GBDTAdmissionPolicy.__call__`
+  calls `.predict()` once per cache miss, same calling pattern as the
+  MLP. Budgeted extra walltime for the live-replay run rather than
+  assuming it's a problem; if it is, this is exactly the kind of
+  overhead the deployment literature survey (Finding 18) says to move
+  off the critical path, not evidence to abandon the architecture.
+
+**Great Lakes run plan:**
+
+```
+sbatch slurm/train_real_gbdt.sbatch
+```
+
+Trains the GBDT (seconds, CPU-only, no GPU needed), then runs the same
+two evaluations used for the MLP baseline, writing to `*_gbdt.csv` paths
+that don't touch any existing MLP results. Pull back
+`results/real_trace/real_decision_evaluation_gbdt.csv`,
+`real_label_auc_diagnostics_gbdt.csv`, and
+`real_policy_evaluation_gbdt.csv` for comparison against Finding 24's
+MLP numbers.
+
 ## Open questions / next steps
 
 - ~~Switch-collapse (Finding 20.4)~~ -- **RESOLVED as a side effect of
