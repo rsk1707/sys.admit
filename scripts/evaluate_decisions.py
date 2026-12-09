@@ -29,6 +29,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from cache_research.features import with_derived_features
 from cache_research.gbdt_model import (
     load_gbdt_checkpoint,
     predict_consequences_gbdt,
@@ -139,7 +140,7 @@ def main():
                 f"Missing label CSV for {cluster_name}: {csv_path}\n"
                 "See docs/HANDOFF_SRI.md for required artifacts."
             )
-        df = pd.read_csv(csv_path)
+        df = with_derived_features(pd.read_csv(csv_path))
         h_true = df["net_hit_benefit"].to_numpy(dtype=float)
         b_true = df["net_byte_hit_benefit"].to_numpy(dtype=float)
         s = df["object_size"].to_numpy(dtype=float)

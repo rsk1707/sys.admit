@@ -2073,6 +2073,140 @@ against the CSV to confirm it actually spans real values (0 to ~37) --
 still "low range" relative to the training max of 20,489, not a
 different experiment.
 
+### Finding 36: Finding 34's mechanism hypothesis was wrong in its specifics -- the real cause is a sentinel-value confound in `time_since_last_access`, confirmed directly from the model, consistent across both held-out clusters
+
+`gbdt_permutation_importance.csv` and `gbdt_partial_dependence.csv`
+reviewed. **Finding 34's speculative mechanism does not hold up and is
+superseded by this Finding, not just refined.** It guessed cluster3's
+hit-benefit relies mainly on `object_size` and byte-benefit has "no
+strong correlate to lean on." Neither is true: on cluster3, the single
+dominant feature for **both** targets is actually `mean_interarrival`
+(AUC_drop +0.102 hit, +0.133 byte) -- not identified at all in Finding
+34. `object_size` is only the 2nd-most-important hit-benefit feature on
+cluster3 and a middling 7th for byte-benefit there.
+
+**What actually drives cluster10's near-perfect hit-benefit transfer
+(AUC=0.977): `historical_frequency`, and only it.** Permutation
+importance: `historical_frequency` AUC_drop = **+0.7291** -- by a huge
+margin the largest effect in this entire analysis; every other feature
+on cluster10 is ~0.0000 or mildly negative. Partial dependence confirms
+the exact shape hypothesized in Finding 26/34: predicted
+`net_hit_benefit` spikes to **+0.146 at `historical_frequency=0`**, then
+drops immediately to **~-0.02 and stays flat** from frequency~3 onward.
+This precisely matches cluster10's own true structure (freq=0 -> +1.0,
+freq>=1 -> ~0, Finding 26) landing almost entirely in the "spike" region
+of a split a tree learned from cluster3's own ~28,500 very-low-frequency
+rows -- a real, confirmed mechanism, not a guess.
+
+**What actually drives cluster10's catastrophic byte-benefit failure
+(AUC=0.126): `time_since_last_access`, with the single largest effect
+measured anywhere in this analysis.** `time_since_last_access` AUC_drop
+= **-0.5634** -- *negative*, meaning if this one feature were destroyed
+(shuffled to noise), cluster10's byte-benefit AUC would jump from 0.126
+to roughly **0.69**. This is not "no strong signal to lean on" (Finding
+34's guess) -- it is a strong, specific, actively harmful reliance on one
+feature. Proposed mechanism, consistent with every number above:
+`time_since_last_access` encodes "requests since this object's last
+occurrence," with a special large sentinel value (`length + 1`) assigned
+to objects that have *never* been seen before (`core.py`'s
+`extract_features`/`FeatureTracker`, same convention in both). On
+cluster3, a large gap genuinely means "stale, unlikely to be reused" --
+recently-active objects are more valuable, a sensible thing to learn. On
+cluster10, that identical large-gap value is assigned to **first-
+sighting objects**, which (Finding 26) have the *highest* true value on
+this cluster, precisely because of the ~2-requests-per-object structure.
+The same large numeric value means opposite things on the two clusters,
+and the model learned cluster3's meaning.
+
+**Cross-cluster confirmation, not a cluster10-specific fluke.** The same
+feature, same direction, shows up as the dominant negative contributor
+to cluster45's byte-benefit AUC too (`time_since_last_access` AUC_drop =
+-0.0497, by far the largest magnitude among cluster45's byte-benefit
+features) -- much smaller than cluster10's -0.56, consistent with
+cluster45 having a less extreme one-hit-wonder structure, but the same
+sign, the same feature, both held-out clusters. `object_size`'s own
+partial dependence (byte-benefit model) is clean and monotonic on its
+own (-8.49 at size~19 rising to +15.77 at size~310) -- ruling out size as
+a contributor to this specific failure; the problem is isolated to the
+recency-encoding confound.
+
+**This is a confirmed, falsifiable mechanism, not a hypothesis anymore**
+-- strong enough to suggest a concrete, architecture-agnostic fix worth
+flagging (not yet decided on or implemented): separate "never seen
+before" from "seen long ago" explicitly (e.g. a dedicated
+`is_first_sighting` flag, or special-casing the sentinel rather than
+folding it into the same numeric scale as genuine recency gaps) in the
+feature definition itself, in `core.py`/`FeatureTracker`, independent of
+which model architecture consumes it -- this confound would plausibly
+affect the MLP too, just expressed differently (a tree can isolate and
+weaponize a single feature's threshold far more sharply than an MLP's
+smooth global weights can, which may be *why* GBDT's inversion is so much
+more extreme than anything seen from the MLP, not evidence the MLP
+doesn't have the same underlying issue to a lesser degree).
+
+### Finding 37: is_first_sighting fix implemented for BOTH architectures, awaiting a Great Lakes run
+
+Testing Finding 36's proposed fix before moving to MMoE, per explicit
+user direction. Initially scoped to GBDT only to stay cheap; user then
+relaxed the constraint ("you don't have to keep it too cheap... fine as
+long as under a few hours") specifically so the fix could be tested on
+**both** architectures, not just the cheapest one -- directly checking
+Finding 36's claim that this confound "would plausibly affect the MLP
+too, just expressed differently," which was a guess, not yet a tested
+claim. Still genuinely cheap regardless: `historical_frequency` is
+already present in every existing label CSV and in `FeatureTracker`'s
+live output, so no label regeneration and no change to
+`core.py`/`FeatureTracker` was needed for either architecture.
+
+- **`src/cache_research/features.py` (new)**: `DERIVED_FEATURE =
+  "is_first_sighting"`, `with_derived_features(df)` (dataframe path,
+  `(historical_frequency == 0).astype(float)`, safe to call
+  unconditionally), `derive_live_feature(feat)` (live `FeatureTracker`-dict
+  path, same derivation). Factored out of `gbdt_model.py` once a second
+  architecture needed it -- both `learned.py` and `gbdt_model.py` import
+  from here now, no duplicated logic.
+- `GBDTAdmissionPolicy.__call__` (`gbdt_model.py`) and
+  `LearnedAdmissionPolicy.__call__` (`learned.py`) **both** now call
+  `derive_live_feature` before building their input vector -- symmetric
+  treatment, so the live-replay path works identically for either
+  architecture's fixed-feature checkpoint without touching
+  `FeatureTracker` itself.
+- `scripts/train_real_gbdt.py` **and** `scripts/train_real.py` both got
+  the same `--feature-set {baseline,first_sighting}` flag. Each writes to
+  a **separate checkpoint**
+  (`gbdt_real_multioutput_firstsighting_v1.joblib`,
+  `mlp_real_multioutput_firstsighting_v1.pt`) -- neither baseline model
+  (Finding 24, Finding 34) is touched.
+- `scripts/evaluate_decisions.py` and `scripts/evaluate_real_policies.py`:
+  both call `with_derived_features` unconditionally right after loading
+  any label CSV -- zero effect on either baseline path (their
+  `feature_names` never include the new column), only matters when the
+  loaded checkpoint actually asks for `is_first_sighting`.
+
+**Great Lakes run plan (two independent jobs, no ordering constraint
+between them):**
+
+```
+sbatch slurm/train_real_gbdt_firstsighting.sbatch
+sbatch slurm/train_real_mlp_firstsighting.sbatch
+```
+
+Each trains its fixed-feature model (same cluster3-only data, same
+held-out discipline as its own baseline), then runs the same two
+evaluations used for every other model variant this session, writing to
+`*_firstsighting.csv` paths that don't touch either baseline's results.
+Pull back all six output files
+(`real_decision_evaluation_{gbdt,mlp}_firstsighting.csv`,
+`real_label_auc_diagnostics_{gbdt,mlp}_firstsighting.csv`,
+`real_policy_evaluation_{gbdt,mlp}_firstsighting.csv`) -- the number that
+most directly tests Finding 36's hypothesis is cluster10's
+`net_byte_hit_benefit` AUC for GBDT (baseline: 0.126; if the fix works,
+this should move substantially toward or past 0.5); the MLP's own
+cluster10 byte-benefit AUC was never broken in the first place (baseline:
+0.970), so the informative MLP comparison is whether the fix helps,
+hurts, or does nothing to numbers that were already fine, and whether it
+changes cluster45's still-mediocre byte-benefit AUC (baseline MLP: 0.597).
+
 ## Open questions / next steps
 
 - ~~Switch-collapse (Finding 20.4)~~ -- **RESOLVED as a side effect of

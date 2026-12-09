@@ -52,6 +52,7 @@ from cache_research.core import (
     size_threshold,
     step,
 )
+from cache_research.features import with_derived_features
 from cache_research.gbdt_model import (
     GBDTAdmissionPolicy,
     load_gbdt_checkpoint,
@@ -142,7 +143,7 @@ def oracle_taus_for_cluster(labels_csv, checkpoint, predict_fn, scales, byte_pro
     tau per (preference, write_weight). Isolates "wrong threshold" from
     "wrong ranking" -- not a deployable procedure (a real deployment would
     not have a held-out cluster's own true labels available)."""
-    df = pd.read_csv(labels_csv)
+    df = with_derived_features(pd.read_csv(labels_csv))
     feature_names = checkpoint["feature_names"]
     X = df[feature_names].to_numpy(dtype=np.float32)
     h_pred, b_pred_model = predict_fn(X)
