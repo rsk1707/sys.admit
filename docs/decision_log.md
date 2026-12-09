@@ -2063,6 +2063,16 @@ rows x 9 features x 10 repeats x 2 targets, exact cost not yet measured
 `results/real_trace/gbdt_permutation_importance.csv` and
 `results/real_trace/gbdt_partial_dependence.csv` for review.
 
+**Bug fixed before any results existed**: first run crashed in the
+`historical_frequency` partial-dependence call --
+`percentiles=(0.0, 0.02)` degenerates because 8.56% of cluster3's rows
+already have `historical_frequency==0`, so the 0th and 2nd percentiles
+are both exactly 0.0 and sklearn refuses to build a grid from a
+zero-width window. Widened to `percentiles=(0.0, 0.5)`, checked directly
+against the CSV to confirm it actually spans real values (0 to ~37) --
+still "low range" relative to the training max of 20,489, not a
+different experiment.
+
 ## Open questions / next steps
 
 - ~~Switch-collapse (Finding 20.4)~~ -- **RESOLVED as a side effect of
