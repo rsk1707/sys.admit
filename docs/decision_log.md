@@ -2392,6 +2392,49 @@ between?). Given the model-size caveat above, read any improvement as
 "gating+capacity" until/unless a parameter-matched follow-up isolates
 gating alone.
 
+### Finding 40: GBDT pooled-training variant implemented, awaiting a Great Lakes run
+
+User framing: "report the best case for all models" -- pooled training
+(cluster3+cluster45, cluster10 sole held-out) already exists for the MLP
+(Finding 31/32: real but mixed result, B/C improved, A untouched, modest
+cost to cluster3) but was never tried for GBDT. This fills that gap so
+the final report can show each architecture's own best-case variant, not
+just its single-cluster baseline.
+
+`scripts/train_real_gbdt_pooled.py` (new) mirrors
+`scripts/train_real_pooled.py` exactly (same `TRAIN_CSVS`
+cluster3+cluster45, same `CHECK_CSVS` cluster10-only, same pooled
+random 85/15 split, same feature exclusions) but calls
+`fit_gbdt_models`/`save_gbdt_checkpoint` from `gbdt_model.py` instead of
+building a torch MLP -- no raw-feature normalization, consistent with
+the existing single-cluster GBDT script. Writes a separate checkpoint
+(`models/gbdt_real_multioutput_pooled_v1.joblib`); does not touch the
+single-cluster GBDT (Finding 33/34). No changes needed to
+`evaluate_decisions.py`/`evaluate_real_policies.py` -- both already
+take an arbitrary `--checkpoint` path under `--model-type gbdt`.
+
+Note on scope: this only covers GBDT, as asked. MMoE does not have a
+pooled variant yet and has not even completed its first single-cluster
+run (Finding 39) -- "best case for all models" would eventually mean a
+pooled MMoE run too, but that is a separate, not-yet-requested piece of
+work, not implied by this task.
+
+**Great Lakes run:**
+
+```
+sbatch slurm/train_real_gbdt_pooled.sbatch
+```
+
+Writes `real_decision_evaluation_gbdt_pooled.csv`,
+`real_label_auc_diagnostics_gbdt_pooled.csv`,
+`real_policy_evaluation_gbdt_pooled.csv`. Compare cluster10's AUCs
+against the single-cluster GBDT baseline (Finding 34: hit 0.977, byte
+0.126) and cluster45's against both the single-cluster GBDT (hit 0.692,
+byte 0.463) and the pooled MLP (Finding 32) to see whether pooling helps
+GBDT the same way, differently, or not at all -- cluster45 is no longer
+a clean held-out comparison point here since it's now training data,
+only cluster10 is.
+
 ## Open questions / next steps
 
 - ~~Switch-collapse (Finding 20.4)~~ -- **RESOLVED as a side effect of
