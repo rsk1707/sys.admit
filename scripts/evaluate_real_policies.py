@@ -18,12 +18,19 @@ genuine ranking failure -- it is a diagnostic upper bound (a deployment
 without retraining would not have a held-out cluster's own true labels),
 not a proposed deployment procedure.
 
+Model-experimentation branch (decision_log.md Finding 33): --model-type
+{mlp,gbdt} swaps the predictor; baselines, replay, calibration, and output
+schema are all unchanged so the two architectures are directly comparable.
+
 Run from the repository root:
     PYTHONPATH=src python scripts/evaluate_real_policies.py
     PYTHONPATH=src python scripts/evaluate_real_policies.py --byte-proxy
     PYTHONPATH=src python scripts/evaluate_real_policies.py --window 50000
     PYTHONPATH=src python scripts/evaluate_real_policies.py --calibrate \\
         --out results/real_trace/real_policy_evaluation_calibrated.csv
+    PYTHONPATH=src python scripts/evaluate_real_policies.py --model-type gbdt \\
+        --checkpoint models/gbdt_real_multioutput_v1.joblib \\
+        --out results/real_trace/real_policy_evaluation_gbdt.csv
 """
 from __future__ import annotations
 
@@ -44,6 +51,11 @@ from cache_research.core import (
     always_admit,
     size_threshold,
     step,
+)
+from cache_research.gbdt_model import (
+    GBDTAdmissionPolicy,
+    load_gbdt_checkpoint,
+    predict_consequences_gbdt,
 )
 from cache_research.learned import (
     LearnedAdmissionPolicy,
@@ -124,7 +136,7 @@ def size_baselines_for_trace(trace):
     return baselines
 
 
-def oracle_taus_for_cluster(labels_csv, checkpoint, model, scales, byte_proxy):
+def oracle_taus_for_cluster(labels_csv, checkpoint, predict_fn, scales, byte_proxy):
     """Diagnostic-only per-cluster thresholds (Finding 26, Diagnostic 2):
     calibrate utility_threshold against THIS cluster's own true labels, one
     tau per (preference, write_weight). Isolates "wrong threshold" from
@@ -133,7 +145,7 @@ def oracle_taus_for_cluster(labels_csv, checkpoint, model, scales, byte_proxy):
     df = pd.read_csv(labels_csv)
     feature_names = checkpoint["feature_names"]
     X = df[feature_names].to_numpy(dtype=np.float32)
-    h_pred, b_pred_model = predict_consequences(checkpoint, model, X)
+    h_pred, b_pred_model = predict_fn(X)
     s = df["object_size"].to_numpy(dtype=float)
     b_pred = h_pred * s if byte_proxy else b_pred_model
     h_true = df["net_hit_benefit"].to_numpy(dtype=float)
@@ -158,6 +170,7 @@ def oracle_taus_for_cluster(labels_csv, checkpoint, model, scales, byte_proxy):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--model-type", choices=["mlp", "gbdt"], default="mlp")
     parser.add_argument("--window", type=int, default=15_000)
     parser.add_argument("--byte-proxy", action="store_true")
     parser.add_argument(
@@ -169,13 +182,34 @@ def main():
             "ranking failures; not a deployable no-retrain procedure."
         ),
     )
-    parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT_PATH)
+    parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--labels", type=Path, default=CLUSTER3_LABELS)
     parser.add_argument("--out", type=Path, default=OUT_DIR / "real_policy_evaluation.csv")
     args = parser.parse_args()
 
-    model, checkpoint = load_mlp_checkpoint(args.checkpoint)
+    if args.model_type == "gbdt":
+        checkpoint_path = args.checkpoint or Path("models/gbdt_real_multioutput_v1.joblib")
+        checkpoint = load_gbdt_checkpoint(checkpoint_path)
+        predict_fn = lambda X: predict_consequences_gbdt(checkpoint, X)
+
+        def make_policy(hit_weight, byte_weight, write_weight, utility_threshold):
+            return GBDTAdmissionPolicy(
+                checkpoint, scales, hit_weight, byte_weight, write_weight,
+                byte_proxy=args.byte_proxy, utility_threshold=utility_threshold,
+            )
+    else:
+        checkpoint_path = args.checkpoint or CHECKPOINT_PATH
+        model, checkpoint = load_mlp_checkpoint(checkpoint_path)
+        predict_fn = lambda X: predict_consequences(checkpoint, model, X)
+
+        def make_policy(hit_weight, byte_weight, write_weight, utility_threshold):
+            return LearnedAdmissionPolicy(
+                model, checkpoint, scales, hit_weight, byte_weight, write_weight,
+                byte_proxy=args.byte_proxy, utility_threshold=utility_threshold,
+            )
+
     scales = fit_real_scales(args.labels)
+    print(f"model_type={args.model_type} checkpoint={checkpoint_path}")
     print(f"Real-data utility scales (fit on cluster3): {scales}")
     print(f"byte_proxy={args.byte_proxy} window={args.window} calibrate={args.calibrate}")
 
@@ -186,11 +220,14 @@ def main():
             Request(key=str(oid), size=size)
             for oid, size in iter_requests(cfg["path"], max_records=args.window)
         ]
-        common = {"cluster": cfg["name"], "capacity": cfg["capacity"], "byte_proxy": args.byte_proxy}
+        common = {
+            "cluster": cfg["name"], "capacity": cfg["capacity"],
+            "byte_proxy": args.byte_proxy, "model_type": args.model_type,
+        }
 
         taus = {}
         if args.calibrate:
-            taus = oracle_taus_for_cluster(cfg["labels"], checkpoint, model, scales, args.byte_proxy)
+            taus = oracle_taus_for_cluster(cfg["labels"], checkpoint, predict_fn, scales, args.byte_proxy)
             print(f"  oracle taus: { {k: round(v, 4) for k, v in taus.items()} }", flush=True)
 
         baselines = [("always_admit", always_admit)]
@@ -211,11 +248,7 @@ def main():
         for preference, write_weight in itertools.product(PREFERENCES, WRITE_WEIGHTS):
             hit_weight, byte_weight = PREFERENCES[preference]
             tau = taus.get((preference, write_weight), 0.0)
-            policy = LearnedAdmissionPolicy(
-                model, checkpoint, scales, hit_weight, byte_weight, write_weight,
-                byte_proxy=args.byte_proxy,
-                utility_threshold=tau,
-            )
+            policy = make_policy(hit_weight, byte_weight, write_weight, tau)
             outcome = replay(trace, cfg["capacity"], policy)
             print(
                 f"  learned[{preference}, ww={write_weight}, tau={tau:.4f}]: "
