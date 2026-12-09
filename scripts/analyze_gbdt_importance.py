@@ -114,9 +114,14 @@ def main():
 
     pdp_records = []
     print("\n=== Partial dependence: historical_frequency, hit-benefit model (low range) ===")
+    # percentiles=(0.0, 0.02) degenerates: 8.56% of cluster3's rows already
+    # have historical_frequency==0, so the 0th-2nd percentile window is a
+    # single repeated value and sklearn refuses to build a grid from it.
+    # (0.0, 0.5) actually spans raw values 0-37ish (checked directly against
+    # this CSV) -- still "low range" relative to the training max (20,489).
     pd_result = partial_dependence(
         models["net_hit_benefit"], X3, features=[freq_idx],
-        grid_resolution=50, percentiles=(0.0, 0.02),
+        grid_resolution=50, percentiles=(0.0, 0.5),
     )
     grid = pd_result["grid_values"][0]
     avg = pd_result["average"][0]
