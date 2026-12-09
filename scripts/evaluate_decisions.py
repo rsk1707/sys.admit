@@ -7,10 +7,11 @@ Professor feedback:
   - Handle zero labels the same way in every AUC (nonzero-only primary).
   - Optional byte proxy: ΔB̂ = ΔĤ * size.
 
-Model-experimentation branch (decision_log.md Finding 33): --model-type
-{mlp,gbdt} swaps which checkpoint format and prediction function are used;
-everything else (AUC, match-rate, oracle-tau diagnostics) is identical so
-numbers are directly comparable across architectures.
+Model-experimentation branch (decision_log.md Finding 33, extended for
+MMoE): --model-type {mlp,gbdt,mmoe} swaps which checkpoint format and
+prediction function are used; everything else (AUC, match-rate,
+oracle-tau diagnostics) is identical so numbers are directly comparable
+across architectures.
 
 Run from the repository root:
     PYTHONPATH=src python scripts/evaluate_decisions.py
@@ -40,6 +41,7 @@ from cache_research.learned import (
     load_mlp_checkpoint,
     predict_consequences,
 )
+from cache_research.mmoe_model import load_mmoe_checkpoint
 
 CHECKPOINT_PATH = Path("models/mlp_real_multioutput_v1.pt")
 CLUSTER3_LABELS = Path("results/real_trace/cluster3_horizon500.csv")
@@ -112,7 +114,7 @@ def auc_pair(y_score: np.ndarray, y_label: np.ndarray) -> tuple[float, float]:
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model-type", choices=["mlp", "gbdt"], default="mlp")
+    parser.add_argument("--model-type", choices=["mlp", "gbdt", "mmoe"], default="mlp")
     parser.add_argument("--byte-proxy", action="store_true")
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=OUT_PATH)
@@ -123,6 +125,10 @@ def main():
         checkpoint_path = args.checkpoint or Path("models/gbdt_real_multioutput_v1.joblib")
         checkpoint = load_gbdt_checkpoint(checkpoint_path)
         predict_fn = lambda X: predict_consequences_gbdt(checkpoint, X)
+    elif args.model_type == "mmoe":
+        checkpoint_path = args.checkpoint or Path("models/mmoe_real_multioutput_v1.pt")
+        model, checkpoint = load_mmoe_checkpoint(checkpoint_path)
+        predict_fn = lambda X: predict_consequences(checkpoint, model, X)
     else:
         checkpoint_path = args.checkpoint or CHECKPOINT_PATH
         model, checkpoint = load_mlp_checkpoint(checkpoint_path)

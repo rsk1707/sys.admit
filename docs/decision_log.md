@@ -2207,6 +2207,191 @@ cluster10 byte-benefit AUC was never broken in the first place (baseline:
 hurts, or does nothing to numbers that were already fine, and whether it
 changes cluster45's still-mediocre byte-benefit AUC (baseline MLP: 0.597).
 
+### Finding 38: is_first_sighting fix results -- a confirmed no-op for GBDT (mechanistically explainable), and a real regression for the MLP (not yet explained)
+
+Results pulled (`real_decision_evaluation_{gbdt,mlp}_firstsighting.csv`,
+`real_label_auc_diagnostics_{gbdt,mlp}_firstsighting.csv`,
+`real_policy_evaluation_{gbdt,mlp}_firstsighting.csv`). Neither outcome
+is the one Finding 36 was hoping for. Reporting both honestly rather than
+re-running until something looks better.
+
+**GBDT: the fix changed nothing, down to the last bit.** Every value in
+`real_label_auc_diagnostics_gbdt_firstsighting.csv` is bitwise identical
+to the pre-fix `real_label_auc_diagnostics_gbdt.csv` -- cluster10
+`net_byte_hit_benefit` AUC is still exactly `0.12593479373184746`, not
+"roughly the same," literally the same float. `real_policy_evaluation_*`
+matches the same way (only `elapsed_seconds` differs, as expected from
+run-to-run timing noise). The most likely mechanism, consistent with the
+bit-for-bit identity: `is_first_sighting` is defined as
+`historical_frequency == 0`, a deterministic threshold function of a
+feature the model already had. A histogram-based tree splitter can
+already isolate exactly that subset by splitting `historical_frequency`
+at (or just above) 0 -- the engineered boolean supplies no partition of
+the data that raw `historical_frequency` couldn't already reach, so it
+can never win a split-gain comparison it wasn't already capable of
+winning without it. This is a general property of tree ensembles, not a
+quirk of this model: a feature that is a monotonic or threshold
+transform of an existing feature is informationally redundant for any
+tree-based splitter, whatever help it might be to a linear/MLP model.
+I have **not** directly confirmed this via permutation importance on the
+firstsighting checkpoint (no training log was pulled, and
+`gbdt_permutation_importance.csv` on disk is from the baseline run, not
+this one) -- flagging the mechanism as the most likely explanation given
+the evidence, not a verified one. A cheap confirming step, if it matters
+later, would be rerunning `scripts/analyze_gbdt_importance.py` against
+`models/gbdt_real_multioutput_firstsighting_v1.joblib` and checking
+`is_first_sighting`'s permutation importance is ~0.
+
+**MLP: the fix made cluster10's best number in the whole project
+substantially worse.** Row-level `net_byte_hit_benefit` AUC on cluster10
+fell from **0.970 (baseline, Finding 24) to 0.551** (near coin-flip) --
+the single strongest generalization result anywhere in this study,
+gone. Everything else moved far less: cluster3 hit AUC 0.676 -> 0.686,
+cluster3 byte AUC 0.689 -> 0.680, cluster45 hit AUC 0.675 -> 0.677,
+cluster45 byte AUC 0.597 -> 0.573, cluster10 hit AUC 0.056 -> 0.143
+(still inverted, <0.5). This is not a row-level-vs-policy disconnect
+like Finding 28's oracle-calibration result -- it holds up at the
+live-replay level too: cluster10's `bytes`-preference `byte_hit_rate`
+(write_weight=0.0) fell from 0.115 to 0.087, both already well under
+`always_admit`'s 0.500, so the fix makes an already-losing policy lose
+more, not flip a win into a loss.
+
+This directly **refutes** Finding 36's extrapolated guess ("would
+plausibly affect the MLP too, just expressed differently") -- the MLP's
+cluster10 byte-benefit was never broken, and adding the feature broke
+it. Two candidate explanations, not yet distinguished:
+1. The derived feature genuinely interacts badly with the existing
+   sentinel encoding for this architecture -- e.g. the extra input
+   dimension changes what the shared hidden layer learns to encode,
+   plausibly reintroducing some version of the A/B/C shared-layer
+   leakage mechanism from Finding 28, now triggered by a different
+   input.
+2. Pure training-run variance: changing `input_dim` from 9 to 10 changes
+   the weight-matrix shapes and therefore the entire random
+   initialization and gradient trajectory, even with `SEED` fixed --
+   this is a fundamentally different training run, not a controlled
+   perturbation of the same one. A 770-ish-parameter MLP's cluster10
+   generalization could simply be fragile to this kind of disturbance,
+   independent of what the new feature means.
+
+These are not distinguished by anything run so far. (2) could be cheaply
+tested by retraining the **baseline** 9-feature MLP a few more times
+with different seeds and checking how much cluster10 byte AUC moves
+run-to-run on its own -- if baseline is already noisy across seeds in
+this range, the firstsighting run's 0.970 -> 0.551 drop is within normal
+variance and not evidence the feature itself is harmful; if baseline is
+stable across seeds, the drop is real signal against this feature for
+the MLP specifically.
+
+**Decision, pending user input:** `is_first_sighting` is not adopted for
+either architecture as currently evidenced -- a confirmed no-op for
+GBDT, and a result that is either harmful or noise for the MLP, neither
+of which clears the bar to merge. Not treating this as "needs more
+tuning to work" (CLAUDE.md: don't tune to make a method look good).
+Recommend closing this fix attempt and moving to MMoE as already
+planned, optionally after the cheap seed-variance check above if the
+user wants (1) vs (2) resolved before writing this up as a negative
+result in the final report.
+
+### Finding 39: MMoE implemented, awaiting a Great Lakes run
+
+User explicitly chose to move on from the is_first_sighting fix attempt
+(Finding 38) to MMoE, as queued since the architecture-pivot decision.
+
+**Why MMoE, tied to the RQs, not just "a model to try":** the baseline
+MLP forces `net_hit_benefit` and `net_byte_hit_benefit` through one
+literal shared hidden layer. Finding 28 traced the uneven byte-benefit
+transfer across clusters (A/B/C) to exactly that: the shared layer has
+to serve both tasks with one fixed combination of hidden units, so a
+cluster whose size-distribution shape differs from training (cluster45's
+continuous spread vs. cluster10's easy bimodal split) gets whatever
+mixture happened to suit cluster3. MMoE (Ma et al. 2018) keeps a shared
+pool of experts -- still "one shared representation," RQ1's actual claim
+-- but gives each task its own gating network, so the two targets can
+draw different soft combinations of the same experts instead of being
+forced through one. This is a direct, motivated test of whether that
+specific mechanism is fixable without giving up the shared-predictor
+story (which fully separate per-objective models, already in the
+baseline suite per CLAUDE.md Section 6, would do by construction instead
+of testing).
+
+**Decisions made explicitly with the user (not defaulted silently):**
+- Training data: **cluster3 only**, cluster10 and cluster45 both held
+  out -- same discipline as the baseline MLP (Finding 24) and GBDT
+  (Finding 33), confirmed by re-checking what GBDT actually used before
+  answering. Deliberately *not* pooled (Finding 31/32's cluster3+cluster45
+  setup) for this first run, so architecture is the only thing that
+  differs from the two existing baselines.
+- Model size: **8 experts, expert_hidden=32** (~3-4k params), the
+  user's explicit pick over a 4-expert/hidden=16 option matched closer
+  to the baseline MLP's 770 params. This means a direct AUC comparison
+  against the baseline MLP conflates "gating helps" with "more capacity
+  helps" -- flag this explicitly if that comparison is reported, rather
+  than implying it isolates the architectural idea alone.
+- Feature set: **baseline (9 features)**, not `is_first_sighting` --
+  follows directly from Finding 38 (confirmed no-op for GBDT, regression
+  for the MLP), not a new decision.
+
+**Implementation** (mirrors the GBDT pattern -- new module, new training
+script, two eval scripts gain a third branch, nothing in the existing
+MLP/GBDT paths is touched):
+- `src/cache_research/mmoe_model.py` (new): `MMoE` (`nn.Module`, 8
+  independent `Linear(9,32)->ReLU` experts, 2 per-task gates
+  `Linear(9,8)->softmax`, 2 per-task towers `Linear(32,1)`),
+  `build_mmoe_model`, `load_mmoe_checkpoint`. Checkpoint format and
+  `model(x_norm) -> (N, 2)` call signature match the MLP's exactly, so
+  `cache_research.learned`'s `LearnedAdmissionPolicy` and
+  `predict_consequences` work unmodified -- MMoE is a drop-in `nn.Module`
+  behind the same generic interface, not a parallel policy
+  implementation.
+- **Bug caught and fixed before any run, not after a crash:**
+  `LearnedAdmissionPolicy.__call__` (the live per-request path) calls the
+  model with an *unbatched* 1-D feature vector -- the plain
+  `nn.Sequential` MLP tolerates that for free (bare `nn.Linear` has no
+  batch-dim requirement), but `MMoE.forward`'s explicit
+  `torch.stack(..., dim=1)` / `torch.einsum("be,beh->bh", ...)` hard-code
+  a batch dimension and would silently produce wrong-shaped tensors (or
+  an einsum dimension-mismatch crash) on a 1-D input. Fixed by detecting
+  `x.dim() == 1`, unsqueezing a batch dim of size 1 before the
+  expert/gate/tower computation, and squeezing it back off before
+  returning -- verified correct by hand-tracing tensor shapes through
+  both the batched (training/offline-eval) and unbatched (live-replay)
+  paths. **Not executed locally**: this machine has no `torch`
+  installed (only the Great Lakes `cad-venv` does), so this is
+  shape-traced-by-hand + `py_compile`-verified, not actually run. The
+  first Great Lakes job is the real test; a remaining shape bug would
+  most likely surface as an immediate crash during training (fails
+  fast, cheap to notice) rather than a silent correctness issue, but
+  that is not a substitute for having actually run it.
+- `scripts/train_real_mmoe.py` (new): same structure as
+  `train_real.py`/`train_real_gbdt.py` -- same `TRAIN_CSV`/`CHECK_CSVS`,
+  same 15%-of-cluster3 validation split, same early-stopping loop
+  (epochs=1000, patience=50, lr=1e-3), same `--feature-set` flag for
+  structural consistency (default `baseline`; see Finding 38 on why
+  `first_sighting` is not recommended). Writes
+  `models/mmoe_real_multioutput_v1.pt`.
+- `scripts/evaluate_decisions.py` and `scripts/evaluate_real_policies.py`:
+  `--model-type` gained `mmoe` alongside `mlp`/`gbdt`, reusing
+  `predict_consequences`/`LearnedAdmissionPolicy` directly (no new
+  evaluation code paths to maintain).
+
+**Great Lakes run:**
+
+```
+sbatch slurm/train_real_mmoe.sbatch
+```
+
+Writes `real_decision_evaluation_mmoe.csv`,
+`real_label_auc_diagnostics_mmoe.csv`, `real_policy_evaluation_mmoe.csv`.
+Pull all three back. The informative comparisons: cluster45's
+byte-benefit AUC (baseline MLP 0.597, GBDT 0.463 -- did MMoE's per-task
+gating move this, given Finding 28 named exactly this number as the
+shared-layer-leakage symptom?) and cluster10's byte-benefit AUC (MLP
+0.970, GBDT 0.126 -- does MMoE land near either extreme or somewhere
+between?). Given the model-size caveat above, read any improvement as
+"gating+capacity" until/unless a parameter-matched follow-up isolates
+gating alone.
+
 ## Open questions / next steps
 
 - ~~Switch-collapse (Finding 20.4)~~ -- **RESOLVED as a side effect of
