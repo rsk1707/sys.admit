@@ -18,9 +18,10 @@ genuine ranking failure -- it is a diagnostic upper bound (a deployment
 without retraining would not have a held-out cluster's own true labels),
 not a proposed deployment procedure.
 
-Model-experimentation branch (decision_log.md Finding 33): --model-type
-{mlp,gbdt} swaps the predictor; baselines, replay, calibration, and output
-schema are all unchanged so the two architectures are directly comparable.
+Model-experimentation branch (decision_log.md Finding 33, extended for
+MMoE): --model-type {mlp,gbdt,mmoe} swaps the predictor; baselines,
+replay, calibration, and output schema are all unchanged so the three
+architectures are directly comparable.
 
 Run from the repository root:
     PYTHONPATH=src python scripts/evaluate_real_policies.py
@@ -65,6 +66,7 @@ from cache_research.learned import (
     load_mlp_checkpoint,
     predict_consequences,
 )
+from cache_research.mmoe_model import load_mmoe_checkpoint
 from cache_research.real_trace import iter_requests
 
 TRACE_ROOT = Path(os.environ.get(
@@ -171,7 +173,7 @@ def oracle_taus_for_cluster(labels_csv, checkpoint, predict_fn, scales, byte_pro
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model-type", choices=["mlp", "gbdt"], default="mlp")
+    parser.add_argument("--model-type", choices=["mlp", "gbdt", "mmoe"], default="mlp")
     parser.add_argument("--window", type=int, default=15_000)
     parser.add_argument("--byte-proxy", action="store_true")
     parser.add_argument(
@@ -196,6 +198,16 @@ def main():
         def make_policy(hit_weight, byte_weight, write_weight, utility_threshold):
             return GBDTAdmissionPolicy(
                 checkpoint, scales, hit_weight, byte_weight, write_weight,
+                byte_proxy=args.byte_proxy, utility_threshold=utility_threshold,
+            )
+    elif args.model_type == "mmoe":
+        checkpoint_path = args.checkpoint or Path("models/mmoe_real_multioutput_v1.pt")
+        model, checkpoint = load_mmoe_checkpoint(checkpoint_path)
+        predict_fn = lambda X: predict_consequences(checkpoint, model, X)
+
+        def make_policy(hit_weight, byte_weight, write_weight, utility_threshold):
+            return LearnedAdmissionPolicy(
+                model, checkpoint, scales, hit_weight, byte_weight, write_weight,
                 byte_proxy=args.byte_proxy, utility_threshold=utility_threshold,
             )
     else:
