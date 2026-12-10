@@ -17,9 +17,20 @@ using the same hyperparameters actually used for the checkpoint report
 the real label CSVs instead of the 54/36-trace synthetic split (train.py's
 hardcoded trace-count check makes it unusable as-is for this).
 
+--feature-set first_sighting (Finding 36/37 fix attempt): adds
+is_first_sighting (derived from historical_frequency==0, no label
+regeneration needed) to separate "never seen before" from "seen long
+ago" -- time_since_last_access's shared sentinel value for both was
+Finding 36's confirmed cause of the GBDT's cluster10 byte-benefit AUC
+collapsing to 0.126. Testing whether the same confound affects the MLP
+too (Finding 36 flagged this as plausible but unconfirmed). Writes to a
+separate checkpoint so the baseline MLP (Finding 24) stays intact.
+
 Run from the repository root:
     PYTHONPATH=src python scripts/train_real.py
+    PYTHONPATH=src python scripts/train_real.py --feature-set first_sighting
 """
+import argparse
 import time
 from copy import deepcopy
 from pathlib import Path
@@ -28,6 +39,8 @@ import numpy as np
 import pandas as pd
 import torch
 from torch import nn
+
+from cache_research.features import with_derived_features
 
 SEED = 42
 TRAIN_CSV = Path("results/real_trace/cluster3_horizon500.csv")
@@ -46,7 +59,6 @@ CHECK_CSVS = {
     "cluster10": Path("results/real_trace/cluster10_horizon500_budget.csv"),
     "cluster45": Path("results/real_trace/cluster45_horizon500.csv"),
 }
-OUTPUT_PATH = Path("models/mlp_real_multioutput_v1.pt")
 VAL_FRACTION = 0.15
 
 TARGET_NAMES = ["net_hit_benefit", "net_byte_hit_benefit"]
@@ -113,15 +125,31 @@ def report_metrics(split_name, model, X, y, target_names, target_mean, target_st
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--feature-set", choices=["baseline", "first_sighting"], default="baseline",
+    )
+    args = parser.parse_args()
     np.random.seed(SEED)
     torch.manual_seed(SEED)
 
     full_train_df = pd.read_csv(TRAIN_CSV)
     extra_check_dfs = {name: pd.read_csv(path) for name, path in CHECK_CSVS.items()}
 
+    if args.feature_set == "first_sighting":
+        full_train_df = with_derived_features(full_train_df)
+        extra_check_dfs = {name: with_derived_features(df) for name, df in extra_check_dfs.items()}
+        output_path = Path("models/mlp_real_multioutput_firstsighting_v1.pt")
+        expected_n_features = 10
+    else:
+        output_path = Path("models/mlp_real_multioutput_v1.pt")
+        expected_n_features = 9
+
     feature_names = [c for c in full_train_df.columns if c not in METADATA]
-    if len(feature_names) != 9:
-        raise ValueError(f"Expected 9 features (cache_capacity excluded); got {feature_names}")
+    if len(feature_names) != expected_n_features:
+        raise ValueError(
+            f"Expected {expected_n_features} features (cache_capacity excluded); got {feature_names}"
+        )
     for name, df in extra_check_dfs.items():
         if set(df.columns) != set(full_train_df.columns):
             raise ValueError(f"Train and {name} columns differ")
@@ -240,7 +268,7 @@ def main():
             model, X_extra_t, y_extra_t, TARGET_NAMES, target_mean, target_std,
         )
 
-    OUTPUT_PATH.parent.mkdir(parents=True, exist_ok=True)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "model_state_dict": {
@@ -264,10 +292,11 @@ def main():
             "seed": SEED,
             "training_seconds": training_seconds,
             "parameter_count": parameter_count,
+            "feature_set": args.feature_set,
         },
-        OUTPUT_PATH,
+        output_path,
     )
-    print(f"\nModel saved to {OUTPUT_PATH}")
+    print(f"\nModel saved to {output_path}")
     print(
         "NOTE: proof-of-concept only -- one training cluster (see completeness "
         "labels above for each cluster's actual window coverage). Not a "
