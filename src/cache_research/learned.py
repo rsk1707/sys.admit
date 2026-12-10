@@ -9,6 +9,7 @@ import torch
 from torch import nn
 
 from cache_research.core import FeatureTracker, LRUCache
+from cache_research.features import derive_live_feature
 
 
 TARGETS = ["net_hit_benefit", "net_byte_hit_benefit"]
@@ -207,6 +208,7 @@ class LearnedAdmissionPolicy:
         self.decisions += 1
         feat = self.tracker.features(cache, request).as_dict()
         self._flush_pending()
+        feat = derive_live_feature(feat)
 
         x = np.array([feat[name] for name in self.feature_names], dtype=np.float32)
         predicted = self._predict((x - self.mean) / self.std)

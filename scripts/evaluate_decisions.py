@@ -7,9 +7,19 @@ Professor feedback:
   - Handle zero labels the same way in every AUC (nonzero-only primary).
   - Optional byte proxy: ΔB̂ = ΔĤ * size.
 
+Model-experimentation branch (decision_log.md Finding 33, extended for
+MMoE): --model-type {mlp,gbdt,mmoe} swaps which checkpoint format and
+prediction function are used; everything else (AUC, match-rate,
+oracle-tau diagnostics) is identical so numbers are directly comparable
+across architectures.
+
 Run from the repository root:
     PYTHONPATH=src python scripts/evaluate_decisions.py
     PYTHONPATH=src python scripts/evaluate_decisions.py --byte-proxy
+    PYTHONPATH=src python scripts/evaluate_decisions.py --model-type gbdt \\
+        --checkpoint models/gbdt_real_multioutput_v1.joblib \\
+        --out results/real_trace/real_decision_evaluation_gbdt.csv \\
+        --diag-out results/real_trace/real_label_auc_diagnostics_gbdt.csv
 """
 from __future__ import annotations
 
@@ -20,12 +30,18 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from cache_research.features import with_derived_features
+from cache_research.gbdt_model import (
+    load_gbdt_checkpoint,
+    predict_consequences_gbdt,
+)
 from cache_research.learned import (
     calibrate_utility_threshold,
     fit_real_scales,
     load_mlp_checkpoint,
     predict_consequences,
 )
+from cache_research.mmoe_model import load_mmoe_checkpoint
 
 CHECKPOINT_PATH = Path("models/mlp_real_multioutput_v1.pt")
 CLUSTER3_LABELS = Path("results/real_trace/cluster3_horizon500.csv")
@@ -98,16 +114,28 @@ def auc_pair(y_score: np.ndarray, y_label: np.ndarray) -> tuple[float, float]:
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--model-type", choices=["mlp", "gbdt", "mmoe"], default="mlp")
     parser.add_argument("--byte-proxy", action="store_true")
-    parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT_PATH)
+    parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--out", type=Path, default=OUT_PATH)
     parser.add_argument("--diag-out", type=Path, default=DIAG_PATH)
     args = parser.parse_args()
 
-    model, checkpoint = load_mlp_checkpoint(args.checkpoint)
+    if args.model_type == "gbdt":
+        checkpoint_path = args.checkpoint or Path("models/gbdt_real_multioutput_v1.joblib")
+        checkpoint = load_gbdt_checkpoint(checkpoint_path)
+        predict_fn = lambda X: predict_consequences_gbdt(checkpoint, X)
+    elif args.model_type == "mmoe":
+        checkpoint_path = args.checkpoint or Path("models/mmoe_real_multioutput_v1.pt")
+        model, checkpoint = load_mmoe_checkpoint(checkpoint_path)
+        predict_fn = lambda X: predict_consequences(checkpoint, model, X)
+    else:
+        checkpoint_path = args.checkpoint or CHECKPOINT_PATH
+        model, checkpoint = load_mlp_checkpoint(checkpoint_path)
+        predict_fn = lambda X: predict_consequences(checkpoint, model, X)
     feature_names = checkpoint["feature_names"]
     scales = fit_real_scales(CLUSTER3_LABELS)
-    print(f"scales={scales} byte_proxy={args.byte_proxy}")
+    print(f"model_type={args.model_type} checkpoint={checkpoint_path} scales={scales} byte_proxy={args.byte_proxy}")
 
     records = []
     diagnostics = []
@@ -118,7 +146,7 @@ def main():
                 f"Missing label CSV for {cluster_name}: {csv_path}\n"
                 "See docs/HANDOFF_SRI.md for required artifacts."
             )
-        df = pd.read_csv(csv_path)
+        df = with_derived_features(pd.read_csv(csv_path))
         h_true = df["net_hit_benefit"].to_numpy(dtype=float)
         b_true = df["net_byte_hit_benefit"].to_numpy(dtype=float)
         s = df["object_size"].to_numpy(dtype=float)
@@ -157,7 +185,7 @@ def main():
         })
 
         X = df[feature_names].to_numpy(dtype=np.float32)
-        h_pred, b_pred_model = predict_consequences(checkpoint, model, X)
+        h_pred, b_pred_model = predict_fn(X)
         b_pred = h_pred * s if args.byte_proxy else b_pred_model
 
         # Target-level AUC (helps vs not), independent of preference weights.
