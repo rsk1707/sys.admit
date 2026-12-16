@@ -182,13 +182,25 @@ def live_replay_split(model, checkpoint, scales, hit_weight, byte_weight, write_
     )
     cache = LRUCache(CLUSTER10_CAPACITY)
     warmup_metrics, real_metrics = Metrics(), Metrics()
+    # policy.decisions/.accepted count across the WHOLE replay (warmup +
+    # eval); snapshot their values at the warmup/eval boundary so the
+    # admit-rate diagnostic below reflects the eval phase only, not diluted
+    # by warmup-phase decisions.
+    decisions_at_cutoff, accepted_at_cutoff = None, None
     for position, (obj_id, obj_size) in enumerate(
         iter_requests(CLUSTER10_TRACE, max_records=CLUSTER10_MAX_RECORDS)
     ):
+        if decisions_at_cutoff is None and position == cutoff_position + 1:
+            decisions_at_cutoff, accepted_at_cutoff = policy.decisions, policy.accepted
         request = Request(key=str(obj_id), size=obj_size)
         m = warmup_metrics if position <= cutoff_position else real_metrics
         step(cache, request, m, policy)
-    return real_metrics
+    if decisions_at_cutoff is None:
+        decisions_at_cutoff, accepted_at_cutoff = policy.decisions, policy.accepted
+    eval_decisions = policy.decisions - decisions_at_cutoff
+    eval_accepted = policy.accepted - accepted_at_cutoff
+    accepted_decision_rate = eval_accepted / eval_decisions if eval_decisions else float("nan")
+    return real_metrics, accepted_decision_rate
 
 
 def main():
@@ -217,6 +229,15 @@ def main():
     n_val = int(round(len(ft_rows) * FT_VAL_FRACTION))
     ft_val_df = ft_rows.iloc[shuffled_idx[:n_val]].reset_index(drop=True)
     ft_train_df = ft_rows.iloc[shuffled_idx[n_val:]].reset_index(drop=True)
+
+    # Zero-inflation check (decision_log.md's long-standing, never-run-on-
+    # real-labels open item): a model can crush MSE just by learning to
+    # predict ~0 for the dominant zero-labeled majority, without improving
+    # anything that matters for ranking the rare nonzero rows.
+    for col in target_names:
+        train_zero_pct = 100 * float((ft_train_df[col] == 0).mean())
+        val_zero_pct = 100 * float((ft_val_df[col] == 0).mean())
+        print(f"{col}: ft_train zero-label {train_zero_pct:.1f}% | ft_val zero-label {val_zero_pct:.1f}%")
 
     theta1_state = fine_tune(
         theta0_model, checkpoint["hidden_dim"], feature_names, target_names,
@@ -257,7 +278,7 @@ def main():
                 )
                 tau = calibrate_utility_threshold(u_pred_ft, u_true_ft)
 
-                real_metrics = live_replay_split(
+                real_metrics, accepted_decision_rate = live_replay_split(
                     model_beta, checkpoint, scales, hit_w, byte_w, write_weight, tau, cutoff_position,
                 )
 
@@ -267,6 +288,7 @@ def main():
                     auc_bytes_all=auc_bytes_all, auc_bytes_nonzero=auc_bytes_nz,
                     hit_rate=real_metrics.hit_rate, byte_hit_rate=real_metrics.byte_hit_rate,
                     admitted_bytes=real_metrics.admitted_bytes, eval_requests=real_metrics.requests,
+                    accepted_decision_rate=accepted_decision_rate,
                 )
                 results.append(row)
 
@@ -276,7 +298,8 @@ def main():
     if beta0_reference is not None:
         print(f"\nSanity check -- beta=0 (balanced, write_weight=0.0): "
               f"hit_rate={beta0_reference['hit_rate']:.4f}, "
-              f"byte_hit_rate={beta0_reference['byte_hit_rate']:.4f}. "
+              f"byte_hit_rate={beta0_reference['byte_hit_rate']:.4f}, "
+              f"accepted_decision_rate={beta0_reference['accepted_decision_rate']:.4f}. "
               "Compare by hand against a plain theta_0-only replay over the "
               "same eval window to confirm the blending machinery is wired correctly.")
 
