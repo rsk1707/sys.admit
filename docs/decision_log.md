@@ -2721,8 +2721,146 @@ grid across all three architectures x both training regimes (minus
 38 and not applicable to MMoE) is finally symmetric, and Finding 42's
 and Finding 43's tables can get their last column filled in.
 
+### Finding 45: MMoE pooled results pulled -- the comparison grid is now symmetric; two cross-architecture patterns emerged that weren't visible with only 5 of 6 cells filled
+
+Closes the gap from Finding 42/44. Presenting the complete tables here
+rather than editing Finding 42/43 in place, so the partial-data caveats
+those entries already recorded stay intact as a record of what was
+known at the time.
+
+**Complete `ww=0.0` tables** (both now have all six variants):
+
+`hits` preference (`hit_rate`):
+
+| cluster | always_admit | MLP single | MLP pooled | GBDT single | GBDT pooled | MMoE single | MMoE pooled |
+|---|---|---|---|---|---|---|---|
+| cluster3 (train) | 0.6405 | 0.7107 | 0.6891 | **0.7202** | 0.7105 | 0.6946 | 0.6915 |
+| cluster10 (held out) | 0.5001 | 0.5001\* | 0.5001\* | 0.5001\* | 0.5001\* | 0.5001\* | 0.5001\* |
+| cluster45 (held out/in-sample†) | 0.4735 | 0.4574 | 0.4720 | 0.4569 | 0.4687† | 0.4628 | 0.4727† |
+
+`bytes` preference (`byte_hit_rate`):
+
+| cluster | always_admit | MLP single | MLP pooled | GBDT single | GBDT pooled | MMoE single | MMoE pooled |
+|---|---|---|---|---|---|---|---|
+| cluster3 (train) | 0.5685 | 0.5942 | 0.5739 | **0.6022** | 0.5926 | 0.5780 | 0.5680 |
+| cluster10 (held out) | 0.5001 | 0.1150 | **0.4800** | 0.1145 | 0.5001‡ | 0.1251 | 0.4447 |
+| cluster45 (held out/in-sample†) | **0.4535** | 0.3405 | 0.4376 | 0.3606 | 0.4410† | 0.3818 | 0.4512† |
+
+\*/†/‡ same meaning as Finding 42. Headline is unchanged by adding
+MMoE's pooled column: **still no variant beats `always_admit` on a
+genuinely held-out cluster.** MMoE pooled's cluster45 numbers (0.4727
+hits, 0.4512 bytes) look close to `always_admit`'s but are *also*
+in-sample (cluster45 is training data for pooled MMoE too), so they
+don't change that conclusion -- they're the same caveat as pooled
+GBDT's cluster45 column, not a counterexample to it.
+
+**Two patterns only visible now that the grid is complete:**
+
+1. **A hit/byte AUC mirror-swap under pooling, shared by MLP and MMoE,
+   absent from GBDT.** Pooling cluster3+cluster45 flips cluster10's
+   `net_hit_benefit` AUC from badly inverted to near-perfect, while
+   *degrading* `net_byte_hit_benefit` AUC from near-perfect to
+   mediocre -- for **both** MLP (hit 0.056->0.999, byte 0.970->0.876)
+   and MMoE (hit 0.043->0.999, byte 0.999->0.698). GBDT does the
+   opposite: hit AUC barely moves (0.977->0.974) while byte AUC jumps
+   dramatically (0.126->0.997, Finding 40/41). This is a genuine
+   architecture-level difference in how additional training diversity
+   trades off between the two targets, not an artifact of one run --
+   worth stating directly as RQ2 evidence (the two objectives are not
+   independently optimizable by changing the training data the same
+   way across architectures; the *direction* of the trade-off depends
+   on whether the architecture shares parameters across tasks via a
+   single hidden representation (MLP, MMoE's experts) or trains fully
+   independent per-target models (GBDT).
+2. **The size_p25_10-collapse pattern from Finding 43 is now confirmed
+   across three independent models, not a coincidence.** MMoE pooled's
+   cluster45 `hits, ww=1.0` (hit_rate=0.27573333333333333,
+   write_ratio=0.0414056785411009) and `balanced, ww=1.0`
+   (byte_hit_rate=0.04312820016983496, write_ratio=0.0414056785411009)
+   are **bit-identical** to both GBDT single's and GBDT pooled's
+   numbers on the same cells (Finding 43), which are themselves
+   bit-identical to the plain `size_p25_10` heuristic baseline. Three
+   independently-trained models (two GBDT variants, one MMoE variant),
+   different architectures, converge on the exact same admission
+   decisions once write-cost pressure dominates on this cluster. Likely
+   mechanism (still not instrumented beyond the numeric match, but now
+   better supported than Finding 43's single-pair coincidence):
+   `object_size` enters the utility linearly via the write-cost term,
+   and once `write_weight` is large enough relative to the hit/byte
+   predictions' own scale, the admission rule reduces to a pure size
+   threshold regardless of what each model's benefit head predicts.
+   Report-worthy as a clean illustration of a decision-layer
+   degeneracy, independent of predictor architecture.
+
+### Finding 46: pooled training partially teaches a workload's consequences (hit-benefit) but not fully (byte-benefit), even in-sample -- a third point on the generalization spectrum, not just pass/fail
+
+Prompted by a presentation-planning question: if a workload is included in
+pooled training (cluster45, pooled with cluster3), does the model actually
+learn *that workload's* consequences, even though the live-replay headline
+(Finding 42/45) says no pooled variant beats `always_admit` on any
+genuinely held-out cluster? Synthesizes existing numbers (Table 1 of
+`docs/model_architecture_comparison.md`, Finding 45's MMoE-pooled AUC
+diagnostics) in a new cut, not a new run.
+
+**Live-policy level:** pooling cluster45 into training closes most of the
+gap to `always_admit` but does not close it entirely, even though cluster45
+is in-sample for the pooled models:
+
+| | always_admit | single-cluster (cluster45 truly unseen) | pooled (cluster45 in training) |
+|---|---:|---:|---:|
+| cluster45, hits | 0.4735 | 0.457-0.463 | 0.469-0.473 |
+| cluster45, bytes | 0.4535 | 0.340-0.382 | 0.438-0.451 |
+
+**Prediction level (MMoE pooled, `real_label_auc_diagnostics_mmoe_pooled.csv`):**
+cluster45 hit-benefit AUC is a real, non-trivial 0.693 all-rows / 0.815
+nonzero-only -- a genuinely learned signal, not noise. cluster45
+byte-benefit AUC is 0.476 all-rows and **0.240 nonzero-only (worse than
+random)**.
+
+**Conclusion, stated precisely rather than as a clean yes/no:** pooling
+training data that includes a workload teaches the model that workload's
+*hit-benefit* consequences reasonably well, but not its *byte-benefit*
+consequences -- and the live decision policy, which needs both, doesn't
+translate the partial win into beating the trivial baseline even in this
+best within-training-set case. This localizes the bottleneck (byte
+prediction + the decision threshold, not "the model learns nothing about
+workloads it has seen") rather than leaving the generalization story as a
+flat wall. Only `cluster3` -- present in literally every training
+configuration tried -- shows a clear, unambiguous win over `always_admit`.
+Planned for the presentation as a middle beat inside the RQ3 section,
+between the RQ1 positive demo and the stark headline negative result.
+
+### Finding 47: dataset-slide stats computed directly from the local label CSVs -- cluster45's object-size distribution is bimodal, not "uniformly modest" as Finding 26 described it
+
+Prompted by building the presentation's dataset slide. `results/real_trace/{cluster3,cluster10,cluster45}_horizon500.csv` are already present locally (no Great Lakes access needed) and each row carries `object_size`, so stats were computed directly (awk, one pass per file) rather than reused from the first-500k-request raw-trace profiling in Findings 4/5 (a different population: these are eligible-cache-miss decision rows from the full label window, not every raw request).
+
+| cluster | rows | unique objects | mean size (B) | stddev (B) | min-max (B) | cache capacity (B) |
+|---|---:|---:|---:|---:|---:|---:|
+| cluster3 | 133,153 | 11,392 | 129.77 | 307.63 | 11-5,432 | 12,673 |
+| cluster10 | 499,487 | 249,765 | 22.03 | 9.17 | 22-3,321 | 55,068 |
+| cluster45 | 324,879 | 180,962 | 48.96 | 58.14 | 3-1,045 | 96,548 |
+
+Rows/unique-objects gives a reuse-density proxy *within this labeled population* (not the same quantity as Finding 2's full-raw-trace 2.0004 for cluster10, but consistent with it as a sanity check): cluster3 11.69, cluster10 2.00, cluster45 1.80.
+
+**New, more precise finding: cluster45's object-size distribution is bimodal, not "uniformly modest" as Finding 26 characterized it.** Binned directly from the same data: 67.25% of rows fall under 25 bytes, 28.38% fall in 100-200 bytes, and essentially nothing (under 1% combined) falls in between (25-50B: 0%, 50-100B: 3.86%, 200-500B: 0.49%, nothing above 1,045B). Two distinct size populations, not a single modest/narrow one. This refines (does not contradict) Finding 26's z-range observation that cluster45's size range is more compressed than cluster10's -- the compression is real, but it comes from two tight clusters rather than one uniform band. Worth using the precise "bimodal" framing in the report/presentation rather than the vaguer "modest diversity" language used so far.
+
+Reproducible via: `awk -F',' 'NR==1{next}{...}' results/real_trace/<cluster>_horizon500.csv` (exact one-liners used are in this session's conversation, not yet saved as a script -- worth turning into a small `scripts/profile_label_sizes.py` if this cut is reused in the report, since it only needs the already-downloaded label CSVs, not a new Great Lakes job).
+
 ## Open questions / next steps
 
+- **New, raised during presentation planning: how much retraining is
+  needed to recover useful performance on a new cluster, and does a small
+  amount (e.g. fine-tuning on a limited sample of the new workload) do
+  meaningfully better than the zero-retraining numbers in Finding 42/45?**
+  Not tested anywhere in this project -- every RQ3 result to date is
+  either zero-shot (single-cluster training) or pooled-before-deployment
+  (pooled training), never "retrain a little after seeing some of the new
+  cluster." Flagged explicitly as future work for the report; if time
+  allows before the final presentation, worth a small feasibility
+  experiment (e.g. fine-tune the frozen cluster3 model on a small labeled
+  sample of cluster10 or cluster45 and compare against the zero-shot and
+  pooled numbers already in hand) rather than asserting an answer without
+  running it.
 - ~~Switch-collapse (Finding 20.4)~~ -- **RESOLVED as a side effect of
   fixing the cluster10 validation leak (Finding 24)**; the retrained model
   no longer collapses even with the original fixed-threshold calibration,
