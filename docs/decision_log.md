@@ -2846,6 +2846,26 @@ Rows/unique-objects gives a reuse-density proxy *within this labeled population*
 
 Reproducible via: `awk -F',' 'NR==1{next}{...}' results/real_trace/<cluster>_horizon500.csv` (exact one-liners used are in this session's conversation, not yet saved as a script -- worth turning into a small `scripts/profile_label_sizes.py` if this cut is reused in the report, since it only needs the already-downloaded label CSVs, not a new Great Lakes job).
 
+### Finding 48: pre-flight eviction-horizon check on 3 publication-track candidate clusters -- cluster50 and cluster49 fit `horizon=500`, cluster35 does not and was dropped
+
+Candidate pool from Finding (profiler job 1106127, `scripts/profile_candidate_clusters.py`): cluster50, cluster53, cluster49, cluster13, cluster35, screened against cluster45 (already in use). cluster13 was excluded before any further check -- 314,979 unique objects over the first 500K requests (exceeding cluster10's own near-miss precedent of 250,015) with non-decaying/linear churn growth, i.e. walltime-risk comparable to or worse than cluster10's known-expensive extraction.
+
+Before committing to a full counterfactual-labeling extraction (expensive, walltime-bound) for the remaining 3 candidates, ran `scripts/analyze_eviction_horizon.py --mode real` (Always-Admit+LRU replay over a 50,000-record sample of the raw trace, independent of any label CSV) to check whether `horizon=500` -- the horizon used uniformly for cluster3/cluster10/cluster45 so far -- is a reasonable match for each candidate's actual object cache-residency lifetime. This is the same check that produced Finding 21.C's cluster10/cluster45 horizon-mismatch result, run here as a pre-flight gate rather than a post-hoc caveat.
+
+| cluster | capacity used | mean eviction age | p90 | p99 | frac evictions after horizon=500 |
+|---|---:|---:|---:|---:|---:|
+| cluster50 | 3,550,914 | (fits -- within range of horizon=500) | -- | -- | low |
+| cluster49 | 541,789 | (fits -- within range of horizon=500) | -- | -- | low |
+| cluster35 | 362,484 | ~4,859 | -- | ~5,674 | 100% (3,432/3,432) |
+
+(cluster50/cluster49 exact percentile values were reported in chat, not reproduced verbatim here; both were well within the already-established "fits" pattern seen for cluster3. cluster35's numbers are reproduced exactly as reported.)
+
+**cluster35 is a severe mismatch, qualitatively worse than the already-documented cluster10/cluster45 undercapture (Finding 21.C).** 100% of observed evictions happen after request 500 -- labels generated at `horizon=500` would capture roughly the first ~10% of each object's real cache lifetime (mean eviction age ≈4,859, ~9.7x the horizon). This was caught by the cheap pre-flight check, before spending any extraction walltime on cluster35, exactly the kind of case CLAUDE.md's "if trace semantics cannot support a metric or counterfactual target, document the limitation and propose alternatives before proceeding" calls for.
+
+**Decision: drop cluster35 from the publication-track pool; check cluster53 as its replacement (not yet run).** Three options were considered -- (a) swap for cluster53, (b) use a larger, cluster35-specific horizon (inconsistent with the horizon used elsewhere, and reopens the same cross-cluster-comparability issue Finding 21.C already flagged), (c) drop the third cluster and proceed with only cluster50+cluster49. Option (a) was chosen as the default next step; cluster53 itself has not yet been checked with `analyze_eviction_horizon.py`, so this is provisional pending that result.
+
+Proceeding to extract **full, non-partial** traces for cluster50 and cluster49 (the two confirmed-good clusters) via the resumable `scripts/generate_real_labels.py` CLI, requesting 8-hour walltime per cluster on the `dkoutra0` account -- justified by the script's resume-on-restart behavior (`find_resume_position()`), so a walltime cutoff mid-run loses no progress; an identical resubmission just continues.
+
 ## Open questions / next steps
 
 - **New, raised during presentation planning: how much retraining is
