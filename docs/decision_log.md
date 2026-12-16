@@ -2910,6 +2910,16 @@ First run of `scripts/blend_weights_mlp.py` (job 1132574) completed and produced
 
 **Not yet decided:** whether to also run a fixed-tau control sweep (tau fixed at theta_0's own calibration across all beta, isolating the recalibration-per-beta choice's contribution) -- deferred pending the diagnostic-augmented rerun's results.
 
+### Finding 52: the beta=0.4 live-replay peak is a tau-recalibration-driven "admit everything" collapse, not a retraining-amount signal -- zero-inflation ruled out, fixed-tau control needed next
+
+Rerun of `scripts/blend_weights_mlp.py` (job 1137604) with the two Finding 51 diagnostics added. Zero-label check: `net_hit_benefit`/`net_byte_hit_benefit` are 50.0%/49.8% zero in `ft_train`/`ft_val` -- moderate, not the 90%+ needed to explain theta_1's val MSE (still 0.00122 vs theta_0's 0.38372, unchanged from Finding 51) as trivial majority-class prediction. **That hypothesis is ruled out as the primary driver of the live-replay curve.**
+
+**The new `accepted_decision_rate` column settles it instead.** For `hits, write_weight=0.0` on cluster10's eval split: admit rate goes 0.00005 (beta=0) -> 0.0019 (beta=0.2) -> 0.376 (beta=0.3) -> **1.0 -- every single decision admitted (beta=0.4)** -> 0.795 (beta=0.5) -> 0.400 (beta=0.6) -> 0.145 (beta=0.7) -> ~0.003-0.004 (beta=0.8-1.0). The live hit_rate curve tracks this almost exactly (peaking at 0.4999 at beta=0.4) -- **0.4999 is the same degenerate "admit everything" hit rate Finding 45's table already recorded for cluster10** (0.500, both "baseline (best tuned)" and "degenerate" single-cluster/pooled rows). The beta=0.3-0.6 "peak" is tau swinging the policy through the full range from "admits almost nothing" to "admits literally everything" and back -- not a graded response to predictor quality, and not evidence that an intermediate retraining amount is best.
+
+**Conclusion: recalibrating tau at every beta (explicit user choice, Finding 50) is confounding this experiment's central question.** The beta-curve cannot currently distinguish "blending helps" from "tau recalibration happened to pass through the admit-everything region near beta=0.4." Needed next: rerun with **tau fixed at theta_0's own single calibration** (computed once at beta=0, reused unchanged across the whole sweep) -- isolates what blending the predictor itself does, independent of this calibration instability. This was the original recommendation before Finding 50's design discussion; now has direct supporting evidence rather than just a theoretical risk.
+
+**Still open, lower priority:** theta_1's 314x val-MSE improvement (0.38372 -> 0.00122) is not explained by zero-inflation and remains unexplained -- possibly a genuine fit to cluster10's local input/output relationship (plausible given ~339k fine-tune-train rows for a 770-parameter model), possibly leakage from the ft_train/ft_val split being random rather than temporal (the same stateful-feature-correlation argument that justified splitting `ft_rows`/`eval_rows` by trace position in Finding 50 applies equally to the ft_train/ft_val sub-split, which was left random -- an oversight, not a deliberate choice). Not yet investigated; secondary to the tau-collapse finding above.
+
 ## Open questions / next steps
 
 - **Raised during presentation planning: how much retraining is
