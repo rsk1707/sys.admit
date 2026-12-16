@@ -17,16 +17,24 @@ trained on, making intermediate betas meaningless.
 Live-replay evaluation is stateful and sequential (one LRUCache+Metrics
 pair walking the raw trace in order), so cluster10 is split by TRACE
 POSITION, not by random row sampling: the first FT_FRACTION of positions
-produce theta_1 and calibrate each beta's utility threshold tau (on the
-fine-tune split's own labels -- using the eval split's labels for tau
-would be the same oracle-leakage pattern evaluate_decisions.py already
-flags for its diagnostic-only oracle_tau column, moved from AUC to
-threshold). Live replay walks the full trace from position 0 so the cache
-warms up naturally over the fine-tune portion, but Metrics only
-accumulate once position crosses into the eval tail.
+produce theta_1; the eval tail is used for AUC and live replay. Live
+replay walks the full trace from position 0 so the cache warms up
+naturally over the fine-tune portion, but Metrics only accumulate once
+position crosses into the eval tail.
+
+tau (the live admission threshold) is calibrated ONCE from theta_0's own
+predictions on the fine-tune split's labels, then reused UNCHANGED across
+every beta (Finding 52) -- using the eval split's labels instead would be
+the same oracle-leakage pattern evaluate_decisions.py already flags for
+its diagnostic-only oracle_tau column; recalibrating per beta (the
+original Finding 50 design) was shown to swing the live policy between
+admitting almost nothing and admitting literally everything, independent
+of predictor quality, which would have made the beta-curve unreadable.
 
 FT_FRACTION, FT_LR, and the beta step size are first-pass guesses, not
-measured/established conventions -- see Finding 50.
+measured/established conventions -- see Finding 50. The ft_train/ft_val
+sub-split is temporal (not random), same reasoning as the outer split --
+see Finding 52.
 
 Run from the repository root (requires models/mlp_real_multioutput_v1.pt
 pulled locally first -- see Finding 49/50):
@@ -64,7 +72,7 @@ CLUSTER10_TRACE = TRACE_ROOT / "cluster10.oracleGeneral.sample100.zst"
 CLUSTER10_CAPACITY = 55068
 CLUSTER10_MAX_RECORDS = 500_000  # matches the label window cluster10's CSV was generated over
 
-FT_FRACTION = 0.8      # first 80% of trace positions -> fine-tune theta_1 + calibrate tau per beta
+FT_FRACTION = 0.8      # first 80% of trace positions -> fine-tune theta_1 + calibrate the (fixed) tau
 FT_VAL_FRACTION = 0.15  # held-out slice of the fine-tune split, for theta_1's own early stopping
 FT_LR = 1e-4            # 10x smaller than theta_0's original 1e-3 -- standard fine-tuning practice
 FT_EPOCHS = 1000
@@ -225,10 +233,15 @@ def main():
     print(f"cluster10 split at trace_position<={cutoff_position}: "
           f"{len(ft_rows):,} fine-tune rows, {len(eval_rows):,} eval rows")
 
-    shuffled_idx = np.random.RandomState(SEED).permutation(len(ft_rows))
-    n_val = int(round(len(ft_rows) * FT_VAL_FRACTION))
-    ft_val_df = ft_rows.iloc[shuffled_idx[:n_val]].reset_index(drop=True)
-    ft_train_df = ft_rows.iloc[shuffled_idx[n_val:]].reset_index(drop=True)
+    # Temporal (not random) sub-split, same reasoning as the outer
+    # ft_rows/eval_rows split (Finding 50): FeatureTracker-derived features
+    # (historical_frequency, eviction_victim_bytes, etc.) are computed from
+    # accumulated replay state, so temporally-adjacent rows share structure
+    # a random interleave would leak across train/val (Finding 52).
+    ft_rows_sorted = ft_rows.sort_values("trace_position").reset_index(drop=True)
+    ft_val_cutoff = int(np.quantile(ft_rows_sorted["trace_position"], 1 - FT_VAL_FRACTION))
+    ft_train_df = ft_rows_sorted[ft_rows_sorted["trace_position"] <= ft_val_cutoff].reset_index(drop=True)
+    ft_val_df = ft_rows_sorted[ft_rows_sorted["trace_position"] > ft_val_cutoff].reset_index(drop=True)
 
     # Zero-inflation check (decision_log.md's long-standing, never-run-on-
     # real-labels open item): a model can crush MSE just by learning to
@@ -245,6 +258,34 @@ def main():
     )
 
     scales = fit_real_scales(CLUSTER10_LABELS)
+
+    # Fixed tau (Finding 52): calibrated ONCE from theta_0's own predictions
+    # on the fine-tune split, then reused unchanged across every beta.
+    # Recalibrating tau per beta (the original design) was shown to swing
+    # the live policy between admitting almost nothing and admitting
+    # literally everything (accepted_decision_rate 0.00005 -> 1.0 -> 0.004
+    # across the sweep for hits/ww=0), independent of predictor quality --
+    # fixing tau isolates what blending the predictor itself does.
+    h_pred_ft_theta0, b_pred_ft_theta0 = predict_consequences(
+        checkpoint, theta0_model, ft_rows[feature_names].to_numpy(dtype=np.float32),
+    )
+    fixed_tau = {}
+    for preference, (hit_w, byte_w) in PREFERENCES.items():
+        for write_weight in WRITE_WEIGHTS:
+            u_pred_ft = (
+                hit_w * h_pred_ft_theta0 / scales["hits_rms"]
+                + byte_w * b_pred_ft_theta0 / scales["bytes_rms"]
+                - write_weight * ft_rows["object_size"].to_numpy() / scales["write_mean_size"]
+            )
+            u_true_ft = (
+                hit_w * ft_rows["net_hit_benefit"].to_numpy() / scales["hits_rms"]
+                + byte_w * ft_rows["net_byte_hit_benefit"].to_numpy() / scales["bytes_rms"]
+                - write_weight * ft_rows["object_size"].to_numpy() / scales["write_mean_size"]
+            )
+            fixed_tau[(preference, write_weight)] = calibrate_utility_threshold(u_pred_ft, u_true_ft)
+            print(f"Fixed tau [{preference}, write_weight={write_weight}]: "
+                  f"{fixed_tau[(preference, write_weight)]:.4f}")
+
     results = []
     beta0_reference = None
 
@@ -257,26 +298,13 @@ def main():
         h_pred_eval, b_pred_eval = predict_consequences(
             checkpoint, model_beta, eval_rows[feature_names].to_numpy(dtype=np.float32),
         )
-        h_pred_ft, b_pred_ft = predict_consequences(
-            checkpoint, model_beta, ft_rows[feature_names].to_numpy(dtype=np.float32),
-        )
 
         auc_hits_all, auc_hits_nz = auc_pair(h_pred_eval, eval_rows["net_hit_benefit"].to_numpy())
         auc_bytes_all, auc_bytes_nz = auc_pair(b_pred_eval, eval_rows["net_byte_hit_benefit"].to_numpy())
 
         for preference, (hit_w, byte_w) in PREFERENCES.items():
             for write_weight in WRITE_WEIGHTS:
-                u_pred_ft = (
-                    hit_w * h_pred_ft / scales["hits_rms"]
-                    + byte_w * b_pred_ft / scales["bytes_rms"]
-                    - write_weight * ft_rows["object_size"].to_numpy() / scales["write_mean_size"]
-                )
-                u_true_ft = (
-                    hit_w * ft_rows["net_hit_benefit"].to_numpy() / scales["hits_rms"]
-                    + byte_w * ft_rows["net_byte_hit_benefit"].to_numpy() / scales["bytes_rms"]
-                    - write_weight * ft_rows["object_size"].to_numpy() / scales["write_mean_size"]
-                )
-                tau = calibrate_utility_threshold(u_pred_ft, u_true_ft)
+                tau = fixed_tau[(preference, write_weight)]
 
                 real_metrics, accepted_decision_rate = live_replay_split(
                     model_beta, checkpoint, scales, hit_w, byte_w, write_weight, tau, cutoff_position,
