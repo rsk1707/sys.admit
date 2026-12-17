@@ -1,11 +1,11 @@
-"""Plot per-cluster object-size distributions for the dataset slide.
+"""Plot per-cluster object-size distributions for all six study clusters.
 
-Reads the three label CSVs already produced by generate_real_labels.py
+Reads the per-cluster label CSVs already produced by generate_real_labels.py
 (each row's object_size is the size of the object at that admission
 decision -- see docs/decision_log.md Finding 47 for how these numbers
 were first computed by hand with awk). Renders one bar panel per
 cluster rather than one combined clustered-bar chart, since cluster10's
-100%-in-one-bin spike visually swamps the other two clusters when they
+100%-in-one-bin spike visually swamps the other clusters when they
 share a single set of grouped bars.
 
 Run from the repository root:
@@ -16,6 +16,9 @@ Inputs:
     results/real_trace/cluster3_horizon500.csv
     results/real_trace/cluster10_horizon500_budget.csv
     results/real_trace/cluster45_horizon500.csv
+    results/real_trace/cluster49_horizon500.csv
+    results/real_trace/cluster50_horizon500.csv
+    results/real_trace/cluster53_horizon500.csv
 
 Outputs:
     results/figures/cluster_size_distribution.png
@@ -34,6 +37,9 @@ CLUSTERS = {
     "cluster3": Path("results/real_trace/cluster3_horizon500.csv"),
     "cluster10": Path("results/real_trace/cluster10_horizon500_budget.csv"),
     "cluster45": Path("results/real_trace/cluster45_horizon500.csv"),
+    "cluster49": Path("results/real_trace/cluster49_horizon500.csv"),
+    "cluster50": Path("results/real_trace/cluster50_horizon500.csv"),
+    "cluster53": Path("results/real_trace/cluster53_horizon500.csv"),
 }
 
 OUTPUT_DIRS = [Path("results/figures"), Path("reports/figures")]
@@ -44,6 +50,9 @@ COLORS = {
     "cluster3": "#2674A5",
     "cluster10": "#E69F00",
     "cluster45": "#009E73",
+    "cluster49": "#CC79A7",
+    "cluster50": "#56B4E9",
+    "cluster53": "#D55E00",
 }
 
 BIN_EDGES = [0, 25, 50, 100, 200, 500, 1000, 2000, float("inf")]
@@ -62,7 +71,8 @@ def bin_percentages(csv_path: Path) -> pd.Series:
 
 
 def main():
-    fig, axes = plt.subplots(1, 3, figsize=(12.8, 3.8), sharey=True)
+    fig, axes = plt.subplots(2, 3, figsize=(12.8, 7.2), sharey=True)
+    axes = axes.flatten()
 
     for ax, (cluster, path) in zip(axes, CLUSTERS.items()):
         pct = bin_percentages(path)
@@ -92,6 +102,7 @@ def main():
         sns.despine(ax=ax)
 
     axes[0].set_ylabel("Share of labeled rows (%)")
+    axes[3].set_ylabel("Share of labeled rows (%)")
     axes[0].set_ylim(0, 105)
 
     fig.suptitle("Object-size distribution by cluster", fontsize=13, fontweight="bold")
