@@ -26,9 +26,19 @@ collapsing to 0.126. Testing whether the same confound affects the MLP
 too (Finding 36 flagged this as plausible but unconfirmed). Writes to a
 separate checkpoint so the baseline MLP (Finding 24) stays intact.
 
+--train-cluster picks which cluster's labels to train on (default
+cluster3, unchanged default behavior -- writes to
+models/mlp_real_multioutput_v1.pt exactly as before, the frozen theta_0
+several other scripts, e.g. blend_weights_mlp.py, load by that exact
+path). Every OTHER known cluster becomes a held-out check automatically.
+A non-default --train-cluster writes to a SEPARATE checkpoint
+(models/mlp_real_multioutput_<cluster>_v1.pt) so it can never collide
+with or overwrite theta_0.
+
 Run from the repository root:
     PYTHONPATH=src python scripts/train_real.py
     PYTHONPATH=src python scripts/train_real.py --feature-set first_sighting
+    PYTHONPATH=src python scripts/train_real.py --train-cluster cluster49
 """
 import argparse
 import time
@@ -43,22 +53,30 @@ from torch import nn
 from cache_research.features import with_derived_features
 
 SEED = 42
-TRAIN_CSV = Path("results/real_trace/cluster3_horizon500.csv")
-# Both are genuinely held-out check clusters, not a generalization claim
-# either way -- cluster45 sits intermediate between cluster3 and cluster10 on
-# both churn and object-size diversity (docs/decision_log.md), so comparing
-# its transfer behavior against cluster10's tests whether byte-benefit
-# transfer failure (Finding 9) scales with size-distance from cluster3.
+# Single source of truth for every cluster's labels this script knows about.
+# --train-cluster picks one of these as the training set; every other entry
+# becomes an automatic held-out check (see main()). cluster10's labels being
+# a _budget-suffixed file is a naming artifact of when it was generated, not
+# a different schema -- see Finding 49/50.
+ALL_CLUSTER_LABELS = {
+    "cluster3": Path("results/real_trace/cluster3_horizon500.csv"),
+    "cluster10": Path("results/real_trace/cluster10_horizon500_budget.csv"),
+    "cluster45": Path("results/real_trace/cluster45_horizon500.csv"),
+    "cluster49": Path("results/real_trace/cluster49_horizon500.csv"),
+    "cluster50": Path("results/real_trace/cluster50_horizon500.csv"),
+    "cluster53": Path("results/real_trace/cluster53_horizon500.csv"),
+}
+# Historical note (default --train-cluster cluster3 case): cluster45 sits
+# intermediate between cluster3 and cluster10 on both churn and object-size
+# diversity (docs/decision_log.md), so comparing its transfer behavior
+# against cluster10's tests whether byte-benefit transfer failure
+# (Finding 9) scales with size-distance from cluster3.
 #
 # cluster10 used to double as the early-stopping validation set, which meant
 # its "transfer" numbers reflected a model-selection decision made using
 # cluster10 data, not a genuinely unseen cluster (decision_log.md Finding
-# 22, item 2). Early stopping now uses a held-out slice of cluster3's own
-# training data instead, so cluster10 and cluster45 are both clean checks.
-CHECK_CSVS = {
-    "cluster10": Path("results/real_trace/cluster10_horizon500_budget.csv"),
-    "cluster45": Path("results/real_trace/cluster45_horizon500.csv"),
-}
+# 22, item 2). Early stopping now uses a held-out slice of the training
+# cluster's own data instead, so every check cluster stays clean.
 VAL_FRACTION = 0.15
 
 TARGET_NAMES = ["net_hit_benefit", "net_byte_hit_benefit"]
@@ -129,20 +147,40 @@ def main():
     parser.add_argument(
         "--feature-set", choices=["baseline", "first_sighting"], default="baseline",
     )
+    parser.add_argument(
+        "--train-cluster", choices=list(ALL_CLUSTER_LABELS), default="cluster3",
+        help=(
+            "Which cluster's labels to train on. Every other cluster in "
+            "ALL_CLUSTER_LABELS becomes an automatic held-out check. "
+            "Default (cluster3) reproduces the original proof-of-concept "
+            "exactly, including its checkpoint path."
+        ),
+    )
     args = parser.parse_args()
     np.random.seed(SEED)
     torch.manual_seed(SEED)
 
-    full_train_df = pd.read_csv(TRAIN_CSV)
-    extra_check_dfs = {name: pd.read_csv(path) for name, path in CHECK_CSVS.items()}
+    train_cluster = args.train_cluster
+    train_csv = ALL_CLUSTER_LABELS[train_cluster]
+    check_csvs = {
+        name: path for name, path in ALL_CLUSTER_LABELS.items() if name != train_cluster
+    }
 
+    full_train_df = pd.read_csv(train_csv)
+    extra_check_dfs = {name: pd.read_csv(path) for name, path in check_csvs.items()}
+
+    # Non-default training clusters always get a cluster-qualified checkpoint
+    # path -- never the bare mlp_real_multioutput_v1.pt / _firstsighting_v1.pt
+    # names, which several other scripts (blend_weights_mlp.py,
+    # evaluate_real_policies.py's default --checkpoint) load as theta_0.
+    cluster_suffix = "" if train_cluster == "cluster3" else f"_{train_cluster}"
     if args.feature_set == "first_sighting":
         full_train_df = with_derived_features(full_train_df)
         extra_check_dfs = {name: with_derived_features(df) for name, df in extra_check_dfs.items()}
-        output_path = Path("models/mlp_real_multioutput_firstsighting_v1.pt")
+        output_path = Path(f"models/mlp_real_multioutput{cluster_suffix}_firstsighting_v1.pt")
         expected_n_features = 10
     else:
-        output_path = Path("models/mlp_real_multioutput_v1.pt")
+        output_path = Path(f"models/mlp_real_multioutput{cluster_suffix}_v1.pt")
         expected_n_features = 9
 
     feature_names = [c for c in full_train_df.columns if c not in METADATA]
@@ -154,9 +192,10 @@ def main():
         if set(df.columns) != set(full_train_df.columns):
             raise ValueError(f"Train and {name} columns differ")
 
-    # Held-out validation split carved out of cluster3's own rows (shuffled,
-    # fixed seed) -- NOT cluster10 -- so both check clusters stay genuinely
-    # unseen. See the CHECK_CSVS comment above for why this changed.
+    # Held-out validation split carved out of the training cluster's own
+    # rows (shuffled, fixed seed) -- NOT any check cluster -- so every check
+    # cluster stays genuinely unseen. See the ALL_CLUSTER_LABELS comment
+    # above for why this changed.
     shuffled_idx = np.random.RandomState(SEED).permutation(len(full_train_df))
     n_val = int(round(len(full_train_df) * VAL_FRACTION))
     val_idx, train_idx = shuffled_idx[:n_val], shuffled_idx[n_val:]
@@ -174,11 +213,12 @@ def main():
     # completeness_label() describes coverage of a cluster's full window; it
     # is not meaningful on a random row-subsample of that window (the max
     # trace_position lands in whichever split happened to draw the last row),
-    # so report cluster3's overall completeness once, not per split.
-    cluster3_completeness = completeness_label(full_train_df, "cluster3")
-    train_label = f"cluster3 train split, {1 - VAL_FRACTION:.0%}"
-    val_label = f"cluster3 val split, {VAL_FRACTION:.0%} held out"
-    print(f"Source: {cluster3_completeness}")
+    # so report the training cluster's overall completeness once, not per
+    # split.
+    train_completeness = completeness_label(full_train_df, train_cluster)
+    train_label = f"{train_cluster} train split, {1 - VAL_FRACTION:.0%}"
+    val_label = f"{train_cluster} val split, {VAL_FRACTION:.0%} held out"
+    print(f"Source: {train_completeness}")
     print(f"Train ({train_label}): {len(X_train):,} samples")
     print(f"Validation ({val_label}): {len(X_val):,} samples")
     for name, df in extra_check_dfs.items():
