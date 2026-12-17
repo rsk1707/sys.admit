@@ -36,6 +36,9 @@ LABEL_CSVS = {
     "cluster3": Path("results/real_trace/cluster3_horizon500.csv"),
     "cluster10": Path("results/real_trace/cluster10_horizon500_budget.csv"),
     "cluster45": Path("results/real_trace/cluster45_horizon500.csv"),
+    "cluster49": Path("results/real_trace/cluster49_horizon500.csv"),
+    "cluster50": Path("results/real_trace/cluster50_horizon500.csv"),
+    "cluster53": Path("results/real_trace/cluster53_horizon500.csv"),
 }
 OUT_PATH = Path("results/real_trace/real_feature_correlations.csv")
 
