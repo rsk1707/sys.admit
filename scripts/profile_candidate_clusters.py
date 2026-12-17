@@ -1,18 +1,31 @@
 #!/usr/bin/env python3
-"""Profile candidate clusters to find a third workload for the real-data
-RQ2 comparison -- either intermediate between cluster3 and cluster10 on
-churn/catalog-size, or clearly different from both.
+"""Profile candidate clusters' churn/size characteristics.
 
-Reference points already established (docs/decision_log.md):
-  cluster3:  11,400 unique objects / 500k requests, decaying churn,
-             mean object size 111.2 bytes, stddev 250.2 (heavy-tailed)
-  cluster10: 250,015 unique objects / 500k requests, flat 50% new-object
-             rate (no decay), mean object size 22.0 bytes (near-uniform)
+Originally used to find a third workload for the real-data RQ2 comparison
+(job 1106127, decision_log.md Finding 48) -- that selection is done
+(cluster50/49/53 picked, cluster13/35 excluded). Repurposed here (Finding
+58) to close a gap that selection run left: its churn numbers for
+cluster49/50/53 were used to screen candidates but never reproduced in
+Finding 3's own format (per-chunk NEW-OBJECT RATE, not just cumulative
+unique count), so there is no churn characterization for these three
+clusters directly comparable to Finding 3's cluster3/cluster10 numbers.
+CANDIDATES is trimmed to just those three; cluster45/13/35 already have
+documented numbers elsewhere (Finding 2/5, Finding 48) and don't need
+re-running.
+
+Reference points already established (docs/decision_log.md, Finding 3):
+  cluster3:  11,400 unique objects / 500k requests, decaying churn (starts
+             6.4% new/chunk, settles to ~1.3-2.4% new/chunk)
+  cluster10: 250,015 unique objects / 500k requests, flat 50.0% new/chunk
+             in every single chunk, zero decay (mean object size 22.0
+             bytes, near-uniform)
 
 Checks, per candidate, in a single pass over the first WINDOW requests of
 its sample100 file (already downloaded -- no new download needed):
-  - churn: cumulative unique objects at each CHECKPOINT (decaying like
-    cluster3, or flat like cluster10, or something else entirely)
+  - churn: cumulative unique objects AND per-chunk new-object rate (%) at
+    each CHECKPOINT -- the latter is Finding 3's exact metric, added here
+    so these three clusters are directly comparable to it rather than
+    only to each other.
   - object size: mean and stddev (uniform like cluster10, diverse like
     cluster3, or different again)
 
@@ -24,7 +37,7 @@ from pathlib import Path
 from cache_research.real_trace import iter_oracle_records
 
 TRACE_ROOT = Path("/scratch/engin_root/engin1/srikrish/sys-admit/twitter_traces/sample100")
-CANDIDATES = ["cluster45", "cluster50", "cluster53", "cluster49", "cluster13", "cluster35"]
+CANDIDATES = ["cluster49", "cluster50", "cluster53"]
 WINDOW = 500_000
 CHECKPOINT = 50_000
 
@@ -75,6 +88,18 @@ def main():
     for name, info in results.items():
         trajectory = ", ".join(f"{pos // 1000}k->{cum}" for pos, cum in info["checkpoints"])
         print(f"  {name}: {trajectory}")
+
+    print("\nPer-chunk new-object rate (%), Finding 3's exact metric -- directly")
+    print("comparable to cluster3 (6.4% -> ~1.3-2.4%, decaying) and cluster10")
+    print("(flat 50.0% in every chunk, no decay):")
+    for name, info in results.items():
+        prev_cum = 0
+        rates = []
+        for pos, cum in info["checkpoints"]:
+            new_this_chunk = cum - prev_cum
+            rates.append(f"{100 * new_this_chunk / CHECKPOINT:.1f}%")
+            prev_cum = cum
+        print(f"  {name}: {', '.join(rates)}")
 
     print(
         "\nReference: cluster3 ends at 11,400 unique/500k (decaying churn, "
