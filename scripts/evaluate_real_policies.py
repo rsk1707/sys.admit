@@ -96,6 +96,24 @@ CLUSTERS = [
         "capacity": 96548,
         "labels": Path("results/real_trace/cluster45_horizon500.csv"),
     },
+    {
+        "name": "cluster49",
+        "path": TRACE_ROOT / "cluster49.oracleGeneral.sample100.zst",
+        "capacity": 541789,
+        "labels": Path("results/real_trace/cluster49_horizon500.csv"),
+    },
+    {
+        "name": "cluster50",
+        "path": TRACE_ROOT / "cluster50.oracleGeneral.sample100.zst",
+        "capacity": 3550914,
+        "labels": Path("results/real_trace/cluster50_horizon500.csv"),
+    },
+    {
+        "name": "cluster53",
+        "path": TRACE_ROOT / "cluster53.oracleGeneral.sample100.zst",
+        "capacity": 921373,
+        "labels": Path("results/real_trace/cluster53_horizon500.csv"),
+    },
 ]
 
 PREFERENCES = {"hits": (1.0, 0.0), "bytes": (0.0, 1.0), "balanced": (0.5, 0.5)}

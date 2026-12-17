@@ -22,14 +22,26 @@ replay walks the full trace from position 0 so the cache warms up
 naturally over the fine-tune portion, but Metrics only accumulate once
 position crosses into the eval tail.
 
-tau (the live admission threshold) is calibrated ONCE from theta_0's own
-predictions on the fine-tune split's labels, then reused UNCHANGED across
-every beta (Finding 52) -- using the eval split's labels instead would be
-the same oracle-leakage pattern evaluate_decisions.py already flags for
-its diagnostic-only oracle_tau column; recalibrating per beta (the
-original Finding 50 design) was shown to swing the live policy between
-admitting almost nothing and admitting literally everything, independent
-of predictor quality, which would have made the beta-curve unreadable.
+tau (the live admission threshold) is seeded ONCE from theta_0's own
+predictions on the fine-tune split's labels (Finding 52 -- using the eval
+split's labels instead would be the same oracle-leakage pattern
+evaluate_decisions.py already flags for its diagnostic-only oracle_tau
+column; recalibrating the SEED per beta, the original Finding 50 design,
+was shown to swing the live policy between admitting almost nothing and
+admitting literally everything). That seed alone was not enough (Finding
+53): it is calibrated against the OFFLINE labels CSV's feature columns,
+but live replay computes utility from the live FeatureTracker pipeline --
+a different feature-computation pathway for the same positions, which
+collapsed accepted_decision_rate to ~0 everywhere regardless of beta. Per
+learned.py's own LearnedAdmissionPolicy docstring (Finding 20.4/22.1),
+the fix is the adaptive-recalibration mechanism it already implements but
+blend_weights_mlp.py wasn't using: target_admit_rate + recalibrate_every/
+recalibrate_window track a rolling window of the policy's own live
+utility values and recalibrate tau against the live distribution instead
+of the static offline one. target_admit_rate is the ft_rows' own true
+positive rate (mean(u_true > 0)), matching evaluate_objective_switch.py's
+established convention; recalibrate_every=250/recalibrate_window=500 also
+match that script's defaults.
 
 FT_FRACTION, FT_LR, and the beta step size are first-pass guesses, not
 measured/established conventions -- see Finding 50. The ft_train/ft_val
@@ -72,7 +84,7 @@ CLUSTER10_TRACE = TRACE_ROOT / "cluster10.oracleGeneral.sample100.zst"
 CLUSTER10_CAPACITY = 55068
 CLUSTER10_MAX_RECORDS = 500_000  # matches the label window cluster10's CSV was generated over
 
-FT_FRACTION = 0.8      # first 80% of trace positions -> fine-tune theta_1 + calibrate the (fixed) tau
+FT_FRACTION = 0.8      # first 80% of trace positions -> fine-tune theta_1 + compute the tau seed/target_admit_rate
 FT_VAL_FRACTION = 0.15  # held-out slice of the fine-tune split, for theta_1's own early stopping
 FT_LR = 1e-4            # 10x smaller than theta_0's original 1e-3 -- standard fine-tuning practice
 FT_EPOCHS = 1000
@@ -82,6 +94,11 @@ FT_MIN_DELTA = 1e-5
 BETAS = [round(0.1 * i, 1) for i in range(11)]  # 0.0, 0.1, ..., 1.0
 PREFERENCES = {"hits": (1.0, 0.0), "bytes": (0.0, 1.0), "balanced": (0.5, 0.5)}
 WRITE_WEIGHTS = (0.0, 1.0)
+
+# Adaptive tau recalibration (Finding 53 / learned.py's own Finding 20.4/22.1
+# mechanism), matching evaluate_objective_switch.py's established defaults.
+RECALIBRATE_EVERY = 250
+RECALIBRATE_WINDOW = 500
 
 OUT_PATH = Path("results/real_trace/weight_blend_cluster10.csv")
 
@@ -183,10 +200,13 @@ def fine_tune(theta0_model, hidden_dim, feature_names, target_names, mean, std, 
 
 
 def live_replay_split(model, checkpoint, scales, hit_weight, byte_weight, write_weight,
-                       tau, cutoff_position):
+                       tau_seed, target_admit_rate, cutoff_position):
     policy = LearnedAdmissionPolicy(
         model, checkpoint, scales, hit_weight, byte_weight, write_weight,
-        utility_threshold=tau,
+        utility_threshold=tau_seed,
+        target_admit_rate=target_admit_rate,
+        recalibrate_every=RECALIBRATE_EVERY,
+        recalibrate_window=RECALIBRATE_WINDOW,
     )
     cache = LRUCache(CLUSTER10_CAPACITY)
     warmup_metrics, real_metrics = Metrics(), Metrics()
@@ -208,7 +228,7 @@ def live_replay_split(model, checkpoint, scales, hit_weight, byte_weight, write_
     eval_decisions = policy.decisions - decisions_at_cutoff
     eval_accepted = policy.accepted - accepted_at_cutoff
     accepted_decision_rate = eval_accepted / eval_decisions if eval_decisions else float("nan")
-    return real_metrics, accepted_decision_rate
+    return real_metrics, accepted_decision_rate, policy.utility_threshold
 
 
 def main():
@@ -259,17 +279,19 @@ def main():
 
     scales = fit_real_scales(CLUSTER10_LABELS)
 
-    # Fixed tau (Finding 52): calibrated ONCE from theta_0's own predictions
-    # on the fine-tune split, then reused unchanged across every beta.
-    # Recalibrating tau per beta (the original design) was shown to swing
-    # the live policy between admitting almost nothing and admitting
-    # literally everything (accepted_decision_rate 0.00005 -> 1.0 -> 0.004
-    # across the sweep for hits/ww=0), independent of predictor quality --
-    # fixing tau isolates what blending the predictor itself does.
+    # Tau seed + target admit rate (Finding 53): the seed alone (Finding 52,
+    # calibrated ONCE from theta_0's own predictions on the fine-tune split's
+    # OFFLINE features) collapsed accepted_decision_rate to ~0 everywhere,
+    # because live replay's utility values come from a different (live
+    # FeatureTracker) feature-computation pathway than the offline labels
+    # CSV. target_admit_rate lets LearnedAdmissionPolicy's own adaptive
+    # recalibration (learned.py Finding 20.4/22.1 mechanism) track the live
+    # distribution instead; the seed just avoids an undefined threshold for
+    # the first RECALIBRATE_WINDOW decisions of each replay.
     h_pred_ft_theta0, b_pred_ft_theta0 = predict_consequences(
         checkpoint, theta0_model, ft_rows[feature_names].to_numpy(dtype=np.float32),
     )
-    fixed_tau = {}
+    tau_seed, target_admit_rate = {}, {}
     for preference, (hit_w, byte_w) in PREFERENCES.items():
         for write_weight in WRITE_WEIGHTS:
             u_pred_ft = (
@@ -282,9 +304,11 @@ def main():
                 + byte_w * ft_rows["net_byte_hit_benefit"].to_numpy() / scales["bytes_rms"]
                 - write_weight * ft_rows["object_size"].to_numpy() / scales["write_mean_size"]
             )
-            fixed_tau[(preference, write_weight)] = calibrate_utility_threshold(u_pred_ft, u_true_ft)
-            print(f"Fixed tau [{preference}, write_weight={write_weight}]: "
-                  f"{fixed_tau[(preference, write_weight)]:.4f}")
+            key = (preference, write_weight)
+            tau_seed[key] = calibrate_utility_threshold(u_pred_ft, u_true_ft)
+            target_admit_rate[key] = float(np.mean(u_true_ft > 0))
+            print(f"Tau seed [{preference}, write_weight={write_weight}]: {tau_seed[key]:.4f} "
+                  f"| target_admit_rate: {target_admit_rate[key]:.4f}")
 
     results = []
     beta0_reference = None
@@ -304,14 +328,17 @@ def main():
 
         for preference, (hit_w, byte_w) in PREFERENCES.items():
             for write_weight in WRITE_WEIGHTS:
-                tau = fixed_tau[(preference, write_weight)]
+                key = (preference, write_weight)
 
-                real_metrics, accepted_decision_rate = live_replay_split(
-                    model_beta, checkpoint, scales, hit_w, byte_w, write_weight, tau, cutoff_position,
+                real_metrics, accepted_decision_rate, final_tau = live_replay_split(
+                    model_beta, checkpoint, scales, hit_w, byte_w, write_weight,
+                    tau_seed[key], target_admit_rate[key], cutoff_position,
                 )
 
                 row = dict(
-                    beta=beta, preference=preference, write_weight=write_weight, tau=tau,
+                    beta=beta, preference=preference, write_weight=write_weight,
+                    tau_seed=tau_seed[key], target_admit_rate=target_admit_rate[key],
+                    final_tau=final_tau,
                     auc_hits_all=auc_hits_all, auc_hits_nonzero=auc_hits_nz,
                     auc_bytes_all=auc_bytes_all, auc_bytes_nonzero=auc_bytes_nz,
                     hit_rate=real_metrics.hit_rate, byte_hit_rate=real_metrics.byte_hit_rate,
