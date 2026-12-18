@@ -1,7 +1,7 @@
 {
   "mode": "real",
   "capacity": 921373,
-  "trace": "/scratch/engin_root/engin1/srikrish/sys-admit/twitter_traces/sample100/cluster53.oracleGeneral.sample100.zst",
+  "trace": "/path/to/twitter_traces/sample100/cluster53.oracleGeneral.sample100.zst",
   "max_records": 50000,
   "n_requests": 50000,
   "horizons": [
