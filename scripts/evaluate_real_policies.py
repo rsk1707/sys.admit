@@ -71,7 +71,7 @@ from cache_research.real_trace import iter_requests
 
 TRACE_ROOT = Path(os.environ.get(
     "TWITTER_TRACE_ROOT",
-    "/scratch/engin_root/engin1/srikrish/sys-admit/twitter_traces/sample100",
+    "/path/to/twitter_traces/sample100",
 ))
 CHECKPOINT_PATH = Path("models/mlp_real_multioutput_v1.pt")
 CLUSTER3_LABELS = Path("results/real_trace/cluster3_horizon500.csv")
@@ -95,6 +95,24 @@ CLUSTERS = [
         "path": TRACE_ROOT / "cluster45.oracleGeneral.sample100.zst",
         "capacity": 96548,
         "labels": Path("results/real_trace/cluster45_horizon500.csv"),
+    },
+    {
+        "name": "cluster49",
+        "path": TRACE_ROOT / "cluster49.oracleGeneral.sample100.zst",
+        "capacity": 541789,
+        "labels": Path("results/real_trace/cluster49_horizon500.csv"),
+    },
+    {
+        "name": "cluster50",
+        "path": TRACE_ROOT / "cluster50.oracleGeneral.sample100.zst",
+        "capacity": 3550914,
+        "labels": Path("results/real_trace/cluster50_horizon500.csv"),
+    },
+    {
+        "name": "cluster53",
+        "path": TRACE_ROOT / "cluster53.oracleGeneral.sample100.zst",
+        "capacity": 921373,
+        "labels": Path("results/real_trace/cluster53_horizon500.csv"),
     },
 ]
 

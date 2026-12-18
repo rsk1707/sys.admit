@@ -2721,8 +2721,395 @@ grid across all three architectures x both training regimes (minus
 38 and not applicable to MMoE) is finally symmetric, and Finding 42's
 and Finding 43's tables can get their last column filled in.
 
+### Finding 45: MMoE pooled results pulled -- the comparison grid is now symmetric; two cross-architecture patterns emerged that weren't visible with only 5 of 6 cells filled
+
+Closes the gap from Finding 42/44. Presenting the complete tables here
+rather than editing Finding 42/43 in place, so the partial-data caveats
+those entries already recorded stay intact as a record of what was
+known at the time.
+
+**Complete `ww=0.0` tables** (both now have all six variants):
+
+`hits` preference (`hit_rate`):
+
+| cluster | always_admit | MLP single | MLP pooled | GBDT single | GBDT pooled | MMoE single | MMoE pooled |
+|---|---|---|---|---|---|---|---|
+| cluster3 (train) | 0.6405 | 0.7107 | 0.6891 | **0.7202** | 0.7105 | 0.6946 | 0.6915 |
+| cluster10 (held out) | 0.5001 | 0.5001\* | 0.5001\* | 0.5001\* | 0.5001\* | 0.5001\* | 0.5001\* |
+| cluster45 (held out/in-sample†) | 0.4735 | 0.4574 | 0.4720 | 0.4569 | 0.4687† | 0.4628 | 0.4727† |
+
+`bytes` preference (`byte_hit_rate`):
+
+| cluster | always_admit | MLP single | MLP pooled | GBDT single | GBDT pooled | MMoE single | MMoE pooled |
+|---|---|---|---|---|---|---|---|
+| cluster3 (train) | 0.5685 | 0.5942 | 0.5739 | **0.6022** | 0.5926 | 0.5780 | 0.5680 |
+| cluster10 (held out) | 0.5001 | 0.1150 | **0.4800** | 0.1145 | 0.5001‡ | 0.1251 | 0.4447 |
+| cluster45 (held out/in-sample†) | **0.4535** | 0.3405 | 0.4376 | 0.3606 | 0.4410† | 0.3818 | 0.4512† |
+
+\*/†/‡ same meaning as Finding 42. Headline is unchanged by adding
+MMoE's pooled column: **still no variant beats `always_admit` on a
+genuinely held-out cluster.** MMoE pooled's cluster45 numbers (0.4727
+hits, 0.4512 bytes) look close to `always_admit`'s but are *also*
+in-sample (cluster45 is training data for pooled MMoE too), so they
+don't change that conclusion -- they're the same caveat as pooled
+GBDT's cluster45 column, not a counterexample to it.
+
+**Two patterns only visible now that the grid is complete:**
+
+1. **A hit/byte AUC mirror-swap under pooling, shared by MLP and MMoE,
+   absent from GBDT.** Pooling cluster3+cluster45 flips cluster10's
+   `net_hit_benefit` AUC from badly inverted to near-perfect, while
+   *degrading* `net_byte_hit_benefit` AUC from near-perfect to
+   mediocre -- for **both** MLP (hit 0.056->0.999, byte 0.970->0.876)
+   and MMoE (hit 0.043->0.999, byte 0.999->0.698). GBDT does the
+   opposite: hit AUC barely moves (0.977->0.974) while byte AUC jumps
+   dramatically (0.126->0.997, Finding 40/41). This is a genuine
+   architecture-level difference in how additional training diversity
+   trades off between the two targets, not an artifact of one run --
+   worth stating directly as RQ2 evidence (the two objectives are not
+   independently optimizable by changing the training data the same
+   way across architectures; the *direction* of the trade-off depends
+   on whether the architecture shares parameters across tasks via a
+   single hidden representation (MLP, MMoE's experts) or trains fully
+   independent per-target models (GBDT).
+2. **The size_p25_10-collapse pattern from Finding 43 is now confirmed
+   across three independent models, not a coincidence.** MMoE pooled's
+   cluster45 `hits, ww=1.0` (hit_rate=0.27573333333333333,
+   write_ratio=0.0414056785411009) and `balanced, ww=1.0`
+   (byte_hit_rate=0.04312820016983496, write_ratio=0.0414056785411009)
+   are **bit-identical** to both GBDT single's and GBDT pooled's
+   numbers on the same cells (Finding 43), which are themselves
+   bit-identical to the plain `size_p25_10` heuristic baseline. Three
+   independently-trained models (two GBDT variants, one MMoE variant),
+   different architectures, converge on the exact same admission
+   decisions once write-cost pressure dominates on this cluster. Likely
+   mechanism (still not instrumented beyond the numeric match, but now
+   better supported than Finding 43's single-pair coincidence):
+   `object_size` enters the utility linearly via the write-cost term,
+   and once `write_weight` is large enough relative to the hit/byte
+   predictions' own scale, the admission rule reduces to a pure size
+   threshold regardless of what each model's benefit head predicts.
+   Report-worthy as a clean illustration of a decision-layer
+   degeneracy, independent of predictor architecture.
+
+### Finding 46: pooled training partially teaches a workload's consequences (hit-benefit) but not fully (byte-benefit), even in-sample -- a third point on the generalization spectrum, not just pass/fail
+
+Prompted by a presentation-planning question: if a workload is included in
+pooled training (cluster45, pooled with cluster3), does the model actually
+learn *that workload's* consequences, even though the live-replay headline
+(Finding 42/45) says no pooled variant beats `always_admit` on any
+genuinely held-out cluster? Synthesizes existing numbers (Table 1 of
+`docs/model_architecture_comparison.md`, Finding 45's MMoE-pooled AUC
+diagnostics) in a new cut, not a new run.
+
+**Live-policy level:** pooling cluster45 into training closes most of the
+gap to `always_admit` but does not close it entirely, even though cluster45
+is in-sample for the pooled models:
+
+| | always_admit | single-cluster (cluster45 truly unseen) | pooled (cluster45 in training) |
+|---|---:|---:|---:|
+| cluster45, hits | 0.4735 | 0.457-0.463 | 0.469-0.473 |
+| cluster45, bytes | 0.4535 | 0.340-0.382 | 0.438-0.451 |
+
+**Prediction level (MMoE pooled, `real_label_auc_diagnostics_mmoe_pooled.csv`):**
+cluster45 hit-benefit AUC is a real, non-trivial 0.693 all-rows / 0.815
+nonzero-only -- a genuinely learned signal, not noise. cluster45
+byte-benefit AUC is 0.476 all-rows and **0.240 nonzero-only (worse than
+random)**.
+
+**Conclusion, stated precisely rather than as a clean yes/no:** pooling
+training data that includes a workload teaches the model that workload's
+*hit-benefit* consequences reasonably well, but not its *byte-benefit*
+consequences -- and the live decision policy, which needs both, doesn't
+translate the partial win into beating the trivial baseline even in this
+best within-training-set case. This localizes the bottleneck (byte
+prediction + the decision threshold, not "the model learns nothing about
+workloads it has seen") rather than leaving the generalization story as a
+flat wall. Only `cluster3` -- present in literally every training
+configuration tried -- shows a clear, unambiguous win over `always_admit`.
+Planned for the presentation as a middle beat inside the RQ3 section,
+between the RQ1 positive demo and the stark headline negative result.
+
+### Finding 47: dataset-slide stats computed directly from the local label CSVs -- cluster45's object-size distribution is bimodal, not "uniformly modest" as Finding 26 described it
+
+Prompted by building the presentation's dataset slide. `results/real_trace/{cluster3,cluster10,cluster45}_horizon500.csv` are already present locally (no Great Lakes access needed) and each row carries `object_size`, so stats were computed directly (awk, one pass per file) rather than reused from the first-500k-request raw-trace profiling in Findings 4/5 (a different population: these are eligible-cache-miss decision rows from the full label window, not every raw request).
+
+| cluster | rows | unique objects | mean size (B) | stddev (B) | min-max (B) | cache capacity (B) |
+|---|---:|---:|---:|---:|---:|---:|
+| cluster3 | 133,153 | 11,392 | 129.77 | 307.63 | 11-5,432 | 12,673 |
+| cluster10 | 499,487 | 249,765 | 22.03 | 9.17 | 22-3,321 | 55,068 |
+| cluster45 | 324,879 | 180,962 | 48.96 | 58.14 | 3-1,045 | 96,548 |
+
+Rows/unique-objects gives a reuse-density proxy *within this labeled population* (not the same quantity as Finding 2's full-raw-trace 2.0004 for cluster10, but consistent with it as a sanity check): cluster3 11.69, cluster10 2.00, cluster45 1.80.
+
+**New, more precise finding: cluster45's object-size distribution is bimodal, not "uniformly modest" as Finding 26 characterized it.** Binned directly from the same data: 67.25% of rows fall under 25 bytes, 28.38% fall in 100-200 bytes, and essentially nothing (under 1% combined) falls in between (25-50B: 0%, 50-100B: 3.86%, 200-500B: 0.49%, nothing above 1,045B). Two distinct size populations, not a single modest/narrow one. This refines (does not contradict) Finding 26's z-range observation that cluster45's size range is more compressed than cluster10's -- the compression is real, but it comes from two tight clusters rather than one uniform band. Worth using the precise "bimodal" framing in the report/presentation rather than the vaguer "modest diversity" language used so far.
+
+Reproducible via: `awk -F',' 'NR==1{next}{...}' results/real_trace/<cluster>_horizon500.csv` (exact one-liners used are in this session's conversation, not yet saved as a script -- worth turning into a small `scripts/profile_label_sizes.py` if this cut is reused in the report, since it only needs the already-downloaded label CSVs, not a new Great Lakes job).
+
+### Finding 48: pre-flight eviction-horizon check on 3 publication-track candidate clusters -- cluster50 and cluster49 fit `horizon=500`, cluster35 does not and was dropped
+
+Candidate pool from Finding (profiler job 1106127, `scripts/profile_candidate_clusters.py`): cluster50, cluster53, cluster49, cluster13, cluster35, screened against cluster45 (already in use). cluster13 was excluded before any further check -- 314,979 unique objects over the first 500K requests (exceeding cluster10's own near-miss precedent of 250,015) with non-decaying/linear churn growth, i.e. walltime-risk comparable to or worse than cluster10's known-expensive extraction.
+
+Before committing to a full counterfactual-labeling extraction (expensive, walltime-bound) for the remaining 3 candidates, ran `scripts/analyze_eviction_horizon.py --mode real` (Always-Admit+LRU replay over a 50,000-record sample of the raw trace, independent of any label CSV) to check whether `horizon=500` -- the horizon used uniformly for cluster3/cluster10/cluster45 so far -- is a reasonable match for each candidate's actual object cache-residency lifetime. This is the same check that produced Finding 21.C's cluster10/cluster45 horizon-mismatch result, run here as a pre-flight gate rather than a post-hoc caveat.
+
+| cluster | capacity used | mean eviction age | p90 | p99 | frac evictions after horizon=500 |
+|---|---:|---:|---:|---:|---:|
+| cluster50 | 3,550,914 | (fits -- within range of horizon=500) | -- | -- | low |
+| cluster49 | 541,789 | (fits -- within range of horizon=500) | -- | -- | low |
+| cluster35 | 362,484 | ~4,859 | -- | ~5,674 | 100% (3,432/3,432) |
+
+(cluster50/cluster49 exact percentile values were reported in chat, not reproduced verbatim here; both were well within the already-established "fits" pattern seen for cluster3. cluster35's numbers are reproduced exactly as reported.)
+
+**cluster35 is a severe mismatch, qualitatively worse than the already-documented cluster10/cluster45 undercapture (Finding 21.C).** 100% of observed evictions happen after request 500 -- labels generated at `horizon=500` would capture roughly the first ~10% of each object's real cache lifetime (mean eviction age ≈4,859, ~9.7x the horizon). This was caught by the cheap pre-flight check, before spending any extraction walltime on cluster35, exactly the kind of case CLAUDE.md's "if trace semantics cannot support a metric or counterfactual target, document the limitation and propose alternatives before proceeding" calls for.
+
+**Decision: drop cluster35 from the publication-track pool; swap in cluster53.** Three options were considered -- (a) swap for cluster53, (b) use a larger, cluster35-specific horizon (inconsistent with the horizon used elsewhere, and reopens the same cross-cluster-comparability issue Finding 21.C already flagged), (c) drop the third cluster and proceed with only cluster50+cluster49. Option (a) was chosen.
+
+**cluster53 checked and confirmed a good fit for `horizon=500`** -- in fact the tightest-fitting of all 4 real clusters checked so far (cluster3/cluster10/cluster45/cluster53): capacity 921,373, mean eviction age 218.6, median 179.0, p90 314.0, p99 892.2, only 3.35% of evictions (743/22,195) happen after horizon=500 (96.65% within-horizon). This is a materially better match than cluster10/cluster45's near-total undercapture (Finding 21.C) and obviously better than cluster35's 100%-after-horizon failure above. Final publication-track pool: **cluster50, cluster49, cluster53**.
+
+Proceeding to extract **full, non-partial** traces for all three confirmed-good clusters (cluster50, cluster49, cluster53) via the resumable `scripts/generate_real_labels.py` CLI, requesting 8-hour walltime per cluster on the `dkoutra0` account -- justified by the script's resume-on-restart behavior (`find_resume_position()`), so a walltime cutoff mid-run loses no progress; an identical resubmission just continues.
+
+### Finding 49: `models/mlp_multioutput_v1.pt` is NOT the cluster3-trained real-trace MLP checkpoint -- the real one (`models/mlp_real_multioutput_v1.pt`, per `train_real.py`'s output path) is missing from this checkout
+
+Surfaced while scoping the weight-space-blending (WiSE-FT-style) design for the "how much retraining is needed" RQ3 follow-up: needed to confirm which on-disk checkpoint is θ₀ (the frozen cluster3-trained model). `git log` shows `models/mlp_real_multioutput_v1.pt` -- the path `train_real.py` actually writes to -- has never been committed to this checkout. The only MLP checkpoint present, `models/mlp_multioutput_v1.pt` (same file-date as `mlp_bytes_v1.pt`/`mlp_hits_v1.pt`/`mlp_frequency3.pt`), was inspected directly (`torch.load` on Great Lakes, metadata only) and is clearly a different, earlier experiment:
+
+- `feature_names` includes `cache_capacity` as a 10th feature -- current scripts explicitly exclude it (constant within one capacity, catastrophic across clusters) and expect 9.
+- `horizon = 100`, not the 500 used throughout the real-trace pipeline since.
+- `train_traces = 54`, `val_traces = 36` -- trained/validated across most of the 54 Twitter clusters, not the single-cluster (cluster3) train/val split the current `train_real.py` uses.
+
+**Conclusion: this file predates the real-trace counterfactual-labeling pipeline and must not be used as θ₀ for the blending experiment (or for anything claiming to be "the" cluster3-trained real-trace MLP).** The actual real-trace MLP checkpoint referenced by Findings 24+ either exists only on Great Lakes and was never pulled into this local checkout, or needs to be regenerated by rerunning `scripts/train_real.py` there. Needs to be located or regenerated before the blending experiment's θ₀ can be fixed.
+
+### Finding 50: weight-space blending (WiSE-FT-style) design for "how much retraining is needed" -- cluster50/cluster49/cluster53 extraction jobs completed in under 2 hours each, and `models/mlp_real_multioutput_v1.pt` (the real theta_0) located on Great Lakes
+
+**Extraction update:** the 3 publication-track full-extraction jobs from Finding 48 (cluster50, cluster49, cluster53; `generate_real_labels.py`, 8h requested walltime, `dkoutra0` account) all completed in under 2 hours each -- the 8-hour request was a deliberately conservative guess (no prior per-cluster timing reference existed), not a measured estimate; actual runtime was far shorter. Worth remembering as a data point for future walltime requests on similarly-sized clusters, though still not a confirmed scaling law.
+
+**Checkpoint resolution (Finding 49 follow-up):** `models/mlp_real_multioutput_v1.pt` -- the genuine cluster3-trained, real-trace, horizon=500 MLP checkpoint (`train_real.py`'s actual output path) -- was found on Great Lakes (`~/sys.admit/models/mlp_real_multioutput_v1.pt`, dated 2025-12-08, matching when the real-trace pipeline numbers in Findings 24+ were produced) and needs pulling into this local checkout via `scp`. `models/mlp_multioutput_v1.pt` (the file that was present locally) is now understood precisely: its metadata (`train_traces=54`, `val_traces=36`) matches `scripts/evaluate_policies.py`'s `EXPECTED_TRACES` for **synthetic Zipf-trace** evaluation, not the real Twitter-trace pipeline at all -- confirms Finding 49's conclusion exactly; this file is an early synthetic-workload proof-of-concept, not theta_0.
+
+**Weight-space blending design, finalized:** answers the RQ3 follow-up "does some retraining amount (fine-tuning on a limited sample of the new workload) do meaningfully better than the zero-retraining numbers in Finding 42/45?" (open question, previously unresolved -- see below). Following Wortsman et al. 2022 ("WiSE-FT"): theta_0 = frozen cluster3-trained MLP; theta_1 = theta_0 continued-trained (not reinitialized) on a prefix of cluster10's trace; theta_beta = (1-beta)*theta_0 + beta*theta_1 for beta swept over [0, 1]. Architecture: MLP first (simplest, canonical baseline; MMoE deferred). Axis: beta only -- theta_1 is fixed as "fully fine-tuned" on all of the fine-tuning split, not swept over data-fraction as a second axis (explicit user choice, deferred as a possible follow-up). Target cluster: cluster10, matching its existing role as the project's one genuinely-held-out RQ3 cluster (`train_real_mmoe_pooled.py`'s framing).
+
+**Two methodological points resolved during design, both confirmed by reading the actual eval code rather than assumed:**
+1. **theta_0's normalization stats (`mean`/`std`/`target_mean`/`target_std`) are frozen and reused unchanged for theta_1 and every blended model** -- recomputing them from cluster10 would shift the input/output space theta_0's frozen layers were trained on, making the blend's intermediate activations meaningless at any beta other than 0 or 1.
+2. **Live-replay evaluation is stateful and sequential** (`evaluate_real_policies.py`'s `replay()` walks one `LRUCache`+`Metrics` pair through the raw trace in order), so cluster10 cannot be split randomly by row the way the offline AUC diagnostic can. Resolved by splitting **by trace position**: the first 80% of cluster10's request positions (`FT_FRACTION=0.8`) produce theta_1 (via continued training, LR=1e-4, with its own 15%-held-out early-stopping slice) and calibrate each beta's utility threshold tau (via `calibrate_utility_threshold`, computed on the fine-tune split's own labels -- evaluating tau on the eval split's labels would be the same oracle-leakage pattern `evaluate_decisions.py` already flags for its diagnostic-only `oracle_tau` column, moved from AUC to threshold). Live replay walks the full trace from position 0 so the cache warms up naturally over the fine-tune portion (realistic: a real deployment doesn't reset cache state when swapping in a retrained model), but `Metrics` are only accumulated once request position crosses into the last 20% (eval portion) -- `step()`'s existing cache/metrics separation (`core.py`) made this a small addition to the replay loop, not a change to `core.py` itself.
+
+**Parameters chosen as first-pass guesses, not measured/established conventions -- flagged explicitly, may need revisiting once results are in:** `FT_FRACTION=0.8`, fine-tuning `LR=1e-4` (10x smaller than theta_0's original 1e-3, standard fine-tuning practice but not tuned here), beta step size of 0.1.
+
+Implementation: new script `scripts/blend_weights_mlp.py` (not yet run -- requires `models/mlp_real_multioutput_v1.pt` to be pulled locally or available on Great Lakes first).
+
+### Finding 51: first weight-blend run on cluster10 -- unresolved, likely confounded by zero-inflated-label overfitting and threshold-recalibration instability, NOT yet a result about retraining amount
+
+First run of `scripts/blend_weights_mlp.py` (job 1132574) completed and produced `results/real_trace/weight_blend_cluster10.csv`. Split: `trace_position<=399598` -> 399,589 fine-tune rows, 99,898 eval rows (80/20 by trace position, as designed).
+
+**Two things need resolving before this run's beta-curve can be read as evidence about "how much retraining is needed."**
+
+1. **theta_1's fine-tuning validation MSE (0.00122) is a ~314x drop from theta_0's (0.38372) on the SAME ft_val slice.** This is an implausibly large improvement for 1000-epoch early-stopped continued training at LR=1e-4 from a frozen starting point. Strong suspect: the real-trace labels are heavily zero-inflated (net_hit_benefit/net_byte_hit_benefit are exactly 0 for most decision rows -- most objects are never reused within the horizon), and this project has had an open, never-executed item since early on ("run the label-sparsity diagnostic... before trusting any RMSE/correlation numbers from them") flagging exactly this risk: a model can crush normalized MSE just by learning to predict ~0 for the dominant zero-labeled majority, without improving (or while actively hurting) its ranking of the rare nonzero rows that actually matter for admission decisions. This run is the first direct evidence that risk is live, not theoretical.
+
+2. **beta=0's `auc_hits_nonzero` (~0.9994) directly contradicts the documented theta_0 cluster10 hit-benefit AUC of 0.056 (strongly anti-correlated) from Finding 24.** Finding 45 already caught this *exact* shape of failure once: pooled training flipped cluster10's hit-benefit AUC from 0.056 -> 0.9993 purely via a normalization-basis shift, with **no corresponding live-replay improvement** (`learned[hits,ww=0]` stayed at the same degenerate 0.5001 hit rate either way -- AUC measures ranking, not where the threshold falls). theta_0's normalization stats were deliberately frozen here to avoid a basis shift, but fine-tuned *weights* can produce the same kind of raw-score-distribution shift through a different mechanism (very plausibly the same zero-inflation overfitting from point 1: if theta_1 learns to output near-zero for most inputs and a larger value for a rare few, that alone can produce a dramatic, ranking-quality-independent AUC swing). Alternatively, this could reflect genuine non-stationarity in cluster10's trace (the eval tail -- last 20% of positions -- behaving differently from the full-cluster population Finding 24 measured); not yet distinguished from the overfitting explanation.
+
+3. **tau and live hit_rate move in exact inverse lockstep** for `hits, write_weight=0.0`: tau is minimized (1.187) and hit_rate is maximized (0.4999) at the same beta (0.4), with both reversing in tandem toward beta=1.0. This matches the already-documented Finding 20.4/22.1 pattern (a threshold calibrated on an offline distribution does not track the live replay's own self-selected distribution and can swing independent of real predictor quality) -- recalibrating tau at every beta (explicit user choice, made with this risk flagged in advance) may be the dominant driver of the dramatic inverted-U in the live-replay curve, not a genuine "intermediate retraining amount is best" signal.
+
+**Diagnostics added in response (not yet run):** (a) a zero-label-percentage print for both targets on `ft_train`/`ft_val`, to directly test the overfitting hypothesis; (b) `accepted_decision_rate` in the output CSV, computed correctly as an eval-phase-only admit rate (snapshotting `policy.decisions`/`policy.accepted` at the warmup/eval boundary, since those counters otherwise accumulate across the whole replay including warmup) -- distinguishes "admits almost everything," "admits almost nothing," and a genuine graded response at each beta.
+
+**Not yet decided:** whether to also run a fixed-tau control sweep (tau fixed at theta_0's own calibration across all beta, isolating the recalibration-per-beta choice's contribution) -- deferred pending the diagnostic-augmented rerun's results.
+
+### Finding 52: the beta=0.4 live-replay peak is a tau-recalibration-driven "admit everything" collapse, not a retraining-amount signal -- zero-inflation ruled out, fixed-tau control needed next
+
+Rerun of `scripts/blend_weights_mlp.py` (job 1137604) with the two Finding 51 diagnostics added. Zero-label check: `net_hit_benefit`/`net_byte_hit_benefit` are 50.0%/49.8% zero in `ft_train`/`ft_val` -- moderate, not the 90%+ needed to explain theta_1's val MSE (still 0.00122 vs theta_0's 0.38372, unchanged from Finding 51) as trivial majority-class prediction. **That hypothesis is ruled out as the primary driver of the live-replay curve.**
+
+**The new `accepted_decision_rate` column settles it instead.** For `hits, write_weight=0.0` on cluster10's eval split: admit rate goes 0.00005 (beta=0) -> 0.0019 (beta=0.2) -> 0.376 (beta=0.3) -> **1.0 -- every single decision admitted (beta=0.4)** -> 0.795 (beta=0.5) -> 0.400 (beta=0.6) -> 0.145 (beta=0.7) -> ~0.003-0.004 (beta=0.8-1.0). The live hit_rate curve tracks this almost exactly (peaking at 0.4999 at beta=0.4) -- **0.4999 is the same degenerate "admit everything" hit rate Finding 45's table already recorded for cluster10** (0.500, both "baseline (best tuned)" and "degenerate" single-cluster/pooled rows). The beta=0.3-0.6 "peak" is tau swinging the policy through the full range from "admits almost nothing" to "admits literally everything" and back -- not a graded response to predictor quality, and not evidence that an intermediate retraining amount is best.
+
+**Conclusion: recalibrating tau at every beta (explicit user choice, Finding 50) is confounding this experiment's central question.** The beta-curve cannot currently distinguish "blending helps" from "tau recalibration happened to pass through the admit-everything region near beta=0.4." Needed next: rerun with **tau fixed at theta_0's own single calibration** (computed once at beta=0, reused unchanged across the whole sweep) -- isolates what blending the predictor itself does, independent of this calibration instability. This was the original recommendation before Finding 50's design discussion; now has direct supporting evidence rather than just a theoretical risk.
+
+**Still open, lower priority:** theta_1's 314x val-MSE improvement (0.38372 -> 0.00122) is not explained by zero-inflation and remains unexplained -- possibly a genuine fit to cluster10's local input/output relationship (plausible given ~339k fine-tune-train rows for a 770-parameter model), possibly leakage from the ft_train/ft_val split being random rather than temporal (the same stateful-feature-correlation argument that justified splitting `ft_rows`/`eval_rows` by trace position in Finding 50 applies equally to the ft_train/ft_val sub-split, which was left random -- an oversight, not a deliberate choice). Not yet investigated; secondary to the tau-collapse finding above.
+
+### Finding 53: fixed-tau rerun fixes the admit-everything collapse but introduces admit-almost-nothing instead; the AUC columns (tau-independent) show a striking result that cleanly bridges Finding 24/45's two endpoints
+
+Rerun of `scripts/blend_weights_mlp.py` (job 1142898) with both Finding 52 fixes applied: temporal `ft_train`/`ft_val` split, and tau calibrated once from theta_0's predictions on `ft_rows`, reused unchanged across all beta.
+
+**theta_1's val MSE on `ft_val` is still dramatically lower than theta_0's (0.00426 vs 0.51864, ~122x) even with the temporal split.** The gap narrowed from ~314x (Finding 51/52, random split) to ~122x, so the leakage hypothesis explains *part* of the drop but not all of it -- the remainder is plausibly a genuine fit (770 params, ~339k fine-tune-train rows), but this is not confirmed. Secondary, not blocking.
+
+**`accepted_decision_rate` is now near-zero across literally every beta x preference x write_weight combination** -- the full CSV ranges from 0.0 to ~0.0019 (vs. Finding 52's 1.0 admit-everything spike at beta=0.4). This is a *different* collapse, not a fix: every blended model, at every beta, now rejects essentially every live request. `hit_rate`/`byte_hit_rate` are consequently ~0 everywhere too -- **the live-replay portion of this experiment is currently uninformative about retraining amount**, just via the opposite failure mode from before.
+
+**Ruled out: the true admit rate itself is not low.** Computed independently (outside the script, directly from `cluster10_horizon500_budget.csv`, not trusting the script's own number): `mean(u_true > 0)` on the same `ft_rows` population is ~50.0% for every preference/write_weight combination tested -- not a rare-event population. So a correctly-calibrated tau should admit roughly half of what it's calibrated against, not almost nothing.
+
+**Mechanism identified, with direct support from the codebase's own comments:** `calibrate_utility_threshold` computes tau from `u_pred` built from the **offline labels CSV's feature columns** (`ft_rows[feature_names]`, computed by `generate_real_labels.py`'s extraction pipeline). But the live replay's utility values come from `LearnedAdmissionPolicy.__call__` (`learned.py:207-235`), which computes features via the **live `FeatureTracker`/`derive_live_feature` pipeline** during sequential replay -- a different feature-computation pathway than the offline label CSV, even for the same trace positions. `learned.py:147-154`'s own comment on `LearnedAdmissionPolicy.__init__` names this exact mechanism already: *"a threshold calibrated once on an offline aggregate distribution does not track the live replay's own self-selected utility distribution (confirmed: true labels do not drift across the replay, so the once-collapsed accept rate is a live-feature-distribution-shift artifact, not a change in the data)"* -- this is Finding 20.4/22.1, now reproduced a third time, in a third script.
+
+**The project already has a built fix for exactly this, unused by `blend_weights_mlp.py`:** `LearnedAdmissionPolicy` supports `target_admit_rate` + `recalibrate_every` + `recalibrate_window`, which recalibrate tau from a rolling window of the policy's own live utility values (`_maybe_recalibrate`, `learned.py:170-186`) instead of a single static offline threshold. `scripts/evaluate_objective_switch.py` already uses this in production (`--recalibrate-every` default 250, `--recalibrate-window` default 500, `target_admit_rate = mean(u_true > 0)` from an offline calibration population) -- `blend_weights_mlp.py` instead passes a single static `utility_threshold=tau` and never engages this mechanism. Proposed fix: replace the static `fixed_tau` dict with `target_admit_rate=<ft_rows' true positive rate>` (already computed per preference/write_weight) and `recalibrate_every=250`/`recalibrate_window=500` (matching `evaluate_objective_switch.py`'s established defaults), seeding the initial `utility_threshold` with the existing offline tau so the first `recalibrate_window` decisions aren't undefined. **Not yet implemented -- flagging before editing since this is a tau-handling design change, an axis the user has explicitly weighed in on before (Finding 50).**
+
+**Independent of the tau problem, the AUC columns (computed directly from `eval_rows`' predictions vs. labels, with no tau involved) show a clean, striking, and likely genuine result:** `auc_hits_nonzero` starts at **0.9994 at beta=0** (pure theta_0, cluster3-trained, applied zero-shot to cluster10) and decays smoothly and monotonically to **0.0058 at beta=1.0** (pure theta_1, fully fine-tuned on cluster10's own fine-tune split). These two endpoints closely bracket Finding 24/45's already-documented two data points for cluster10's hit-benefit AUC under different training populations (0.9993 pooled vs. 0.056 single-cluster) -- the beta sweep reveals that **flip is a continuous function of how cluster10-specific the model is, not a binary artifact of which of two training procedures was used.** This is a genuinely interesting, reportable result for the final writeup, but it inherits Finding 24/45's own open caveat: *why* a model foreign to cluster10 ranks cluster10's nonzero-label rows so well in the first place is still not understood, and this finding doesn't resolve that -- it just shows the phenomenon is smooth/continuous rather than a discontinuity between two specific checkpoints.
+
+**CORRECTION (Finding 62): the paragraph above misreads the CSV and should not be used.** `pd.DataFrame.to_csv` writes NaN as an empty field, and `column -t -s,` (used to inspect the file in chat) silently closes up empty columns, shifting every later value one column to the left in the rendered table. `auc_hits_nonzero` and `auc_bytes_nonzero` are actually empty/NaN in every row of this CSV (confirmed directly from the raw file, not the rendered table) -- the 0.9994-to-0.0058 decay described above is really `auc_bytes_all`, and there is a *second*, previously unreported curve, `auc_hits_all`, climbing from 0.0006 to 0.9995. Both are real and more interesting than what's written above once correctly attributed -- see Finding 62 for the corrected reading. Left in place rather than deleted so the correction is visible.
+
+**Implemented (user sign-off given):** `blend_weights_mlp.py` now computes `tau_seed`/`target_admit_rate` per (preference, write_weight) from `ft_rows` and passes both to `LearnedAdmissionPolicy` along with `recalibrate_every=250`/`recalibrate_window=500`, matching `evaluate_objective_switch.py`'s defaults. The output CSV's `tau`/`fixed_tau` column is replaced by three columns: `tau_seed`, `target_admit_rate`, and `final_tau` (the value the adaptive mechanism actually drifted to by the end of each replay) -- comparing `final_tau` against `tau_seed` per beta is the direct check that recalibration is actually engaging, not just sitting at the seed. **This is intended to be the final run of this experiment for the course report.** Rerun not yet completed as of this entry.
+
+### Finding 54: cluster3's weak size-byte correlation confirmed as one end of a spectrum -- cluster49 has by far the strongest intrinsic object_size/net_byte_hit_benefit relationship of any cluster checked; theta_0 transfers badly to it
+
+Extended `scripts/analyze_feature_correlations.py` and `scripts/evaluate_real_policies.py` to the three newly-extracted clusters (cluster49, cluster50, cluster53), reusing their existing per-cluster structures (`LABEL_CSVS`/`CLUSTERS`) rather than new scripts.
+
+**Correlation table, `object_size` vs. `net_byte_hit_benefit` across all 6 clusters now checked:** cluster49 **0.8746**, cluster10 0.3585, cluster45 0.3447, cluster50 0.1355, cluster53 0.0571, cluster3 **0.0399**. cluster49 is not just "higher than cluster3" -- it is far and away the strongest of any cluster checked, over 2x cluster10's. This directly confirms the Finding 26 mechanism's other end: cluster3 (theta_0's only training population) sits at the *weak* extreme of this spectrum, meaning whatever byte-benefit signal theta_0 learned for size had to come from somewhere other than a direct training relationship (Finding 26/33: leaked from the shared-hidden-layer hit-benefit head, where cluster3's size relationship is strong at -0.5904).
+
+**theta_0's zero-shot transfer to cluster49 is the worst failure of any cluster evaluated to date.** `learned[hits, ww=0.0]`: hit_rate=0.1065 vs. `always_admit`'s 0.5792 and even `frequency_5`'s 0.4681 -- the learned policy is far worse than every heuristic baseline on cluster49, not just unremarkable. `learned[balanced, ww=0.0]`: hit_rate=0.1971, same pattern. This is a materially different failure mode from cluster10/cluster45 (Finding 9/24/45), where the learned policy was usually at least competitive with `always_admit` even when it wasn't an improvement.
+
+**Caveat, same instance of the script's own documented limitation (not new):** every cluster's `bytes`-objective row (`learned[bytes, ww=0.0]`) has `byte_hit_rate` nearly identical to that cluster's own `always_admit` row -- cluster49: 0.6522 vs. 0.6522; cluster50: 0.1568 vs. 0.1567; cluster53: 0.4447 vs. 0.4446. This script has always used `utility_threshold=0.0` uncalibrated (its own docstring flags this, Finding 26 Diagnostic 2) and this run didn't pass `--calibrate`, so the `bytes`-objective numbers here are consistent with a near-admit-everything threshold rather than a genuine ranking result -- not read as evidence either way about cluster49's byte-benefit learnability specifically.
+
+**Decision: cluster49 is the recommended `--train-cluster` choice** for the single new single-cluster training run (time-boxed to one cluster, not three, given the report deadline) -- it has the strongest intrinsic size-byte relationship of any cluster available (making it the cleanest test of "does training where size genuinely drives byte-benefit avoid the leaked-sensitivity mechanism"), and theta_0's zero-shot failure there is dramatic enough to give a clear before/after contrast.
+
+### Finding 55: `--train-cluster` added to `train_real.py` for the single-cluster retraining comparison
+
+Added `--train-cluster` (choices: every cluster in the new `ALL_CLUSTER_LABELS` registry, default `cluster3`) so `train_real.py` can train on any of the 6 clusters now labeled, not only cluster3. Default behavior (bare `python scripts/train_real.py`) is byte-for-byte unchanged, including the checkpoint path (`models/mlp_real_multioutput_v1.pt`) -- several other scripts (`blend_weights_mlp.py`, `evaluate_real_policies.py`'s default `--checkpoint`) load that exact path as the frozen theta_0, so this was verified explicitly rather than assumed safe. A non-default `--train-cluster` always writes to a cluster-qualified checkpoint path (`models/mlp_real_multioutput_<cluster>_v1.pt`) so it can never collide with theta_0. Every cluster other than the one trained on becomes an automatic held-out check -- for the default cluster3 case this means the check set grew from {cluster10, cluster45} to {cluster10, cluster45, cluster49, cluster50, cluster53}, a side effect of the registry refactor, not a deliberate new comparison, but a useful one (extends Finding 42/45's generalization table for free on the next default run).
+
+### Finding 56: training on cluster49 learns its own strong size-byte signal well in-distribution (RMSE), but hit-benefit transfer fails everywhere and byte-benefit transfer is split -- RMSE alone cannot settle whether this is decision-useful, by this project's own already-established lesson
+
+`slurm/train_real_cluster49.sbatch` (job 1271251) completed in 61 seconds (well under the 30-minute walltime budgeted). `models/mlp_real_multioutput_cluster49_v1.pt` saved.
+
+**In-distribution (cluster49 train/val), both targets beat the constant-mean baseline:** `net_hit_benefit` val RMSE 0.3531 vs. constant 0.4788 (~26% reduction); `net_byte_hit_benefit` val RMSE 9566.11 vs. constant 20668.06 (~54% reduction). The byte-benefit improvement is substantially larger than the hit-benefit one, consistent with Finding 54's correlation numbers -- cluster49 has a strong, directly learnable size-byte relationship (0.8746) to exploit, unlike cluster3 (0.0399).
+
+**Held-out transfer FROM cluster49, net_hit_benefit: fails on every single one of the 5 check clusters** -- MLP RMSE is worse than (or at best statistically even with) the constant-mean baseline on cluster3 (1.2922 vs. 1.2848), cluster10 (1.0765 vs. 0.5549, ~94% worse), cluster45 (0.6361 vs. 0.6772, a marginal ~6% improvement, the best of the five and still weak), cluster50 (0.9988 vs. 0.9087, ~10% worse), and cluster53 (1.3267 vs. 1.2818, ~4% worse). A cluster49-trained hit-benefit predictor does not transfer anywhere -- a clean negative result, consistent with this project's repeated finding (Findings 16/29) that single-cluster hit-benefit relationships (frequency/recency-driven) are themselves cluster-specific and prone to sign flips.
+
+**Held-out transfer FROM cluster49, net_byte_hit_benefit: split, not uniform.** Large RMSE reductions on cluster3 (1483.54 vs. 16034.40, ~91%), cluster45 (1467.05 vs. 16024.12, ~91%), and cluster10 (3138.03 vs. 16028.50, ~80%); a much weaker reduction on cluster53 (18100.47 vs. 20803.89, ~13%); and an outright **failure on cluster50** (35921.48 vs. 25503.61 -- MLP ~41% *worse* than the constant baseline). cluster50 is also the one new cluster with a near-bimodal size distribution (per `evaluate_real_policies.py`'s own size-percentile baselines: p25/p50 at 22-23 bytes, p75 jumping to 40,712 bytes) rather than cluster49's more consistently large objects -- a plausible, not yet confirmed, explanation for why this specific cluster is the outlier.
+
+**Caution before reading any of this as a decision-quality result:** every number above is RMSE (a magnitude-accuracy metric on the regression targets), not AUC (ranking quality) or a live-replay hit/byte rate. This project has already demonstrated, repeatedly and concretely (Finding 24/45's AUC-vs-live-replay disconnect; Finding 53's tau-calibration confounds), that a predictor's regression accuracy and its usefulness as an admission *decision* signal are not the same thing and can point in different directions. **Do not write up the byte-benefit transfer numbers above as "cluster49 generalizes" without first running the AUC/live-replay pipeline on this checkpoint** -- that is the next and, given the report deadline, probably last step for this comparison:
+
+```bash
+PYTHONPATH=src python scripts/evaluate_real_policies.py \
+    --checkpoint models/mlp_real_multioutput_cluster49_v1.pt \
+    --out results/real_trace/real_policy_evaluation_cluster49.csv
+```
+
+This reuses the already-extended `CLUSTERS` list (Finding 54), giving a row-for-row-comparable table against the existing cluster3-trained `results/real_trace/real_policy_evaluation.csv` across all 6 clusters in one cheap (`window=15000`, no training, no sbatch needed) run.
+
+### Finding 57: cluster49-trained live-replay results confirm the RMSE-vs-decision-quality warning directly -- the byte-objective improvement does not show up in `byte_hit_rate` on any cluster, and a second confound (write_mean_size always fit on cluster3) makes every `write_weight=1.0` row for cluster49/50/53 unreliable in both this run and the original
+
+`results/real_trace/real_policy_evaluation_cluster49.csv` compared row-for-row against the existing cluster3-trained `real_policy_evaluation.csv`, this script's default `tau=0.0000` (uncalibrated) throughout.
+
+**Byte-objective (`learned[bytes, ww=0.0]`) `byte_hit_rate` is at or below `always_admit`'s on every single cluster, including cluster49's own training cluster:** cluster3 0.5711 vs. 0.5685 (±0.5%, noise), cluster10 0.2223 vs. 0.5001 (worse), cluster45 0.4162 vs. 0.4535 (worse), cluster49 0.6522 vs. 0.6522 (identical), cluster50 0.1567 vs. 0.1567 (identical), cluster53 0.4447 vs. 0.4446 (±0.02%, noise). **This directly confirms the warning given before this run: Finding 56's RMSE improvements (80-91% reduction on 3 of 5 held-out clusters) do not show up here as any live byte-hit-rate improvement, anywhere, not even on cluster49's own training data.** Exactly the same near-admit-everything pattern this script's uncalibrated `tau=0.0` already produced for the cluster3-trained checkpoint (Finding 54's caveat) -- this evaluation methodology cannot currently distinguish "the byte-benefit predictor is decision-useless" from "tau=0.0 is the wrong threshold for the byte objective regardless of predictor quality," for either checkpoint. Resolving this needs `--calibrate` (Finding 26 Diagnostic 2's oracle-tau) or a `blend_weights_mlp.py`-style adaptive threshold -- not attempted here given the report deadline.
+
+**New, additional observation: the hits-objective (`learned[hits, ww=0.0]`) row is EXACTLY equal to `always_admit` on all 6 clusters for the cluster49-trained model** (cluster3 0.6405=0.6405, cluster10 0.5001=0.5001, cluster45 0.4735=0.4735, cluster49 0.5792=0.5792, cluster50 0.2835=0.2835, cluster53 0.5401=0.5401) -- a flatness the cluster3-trained checkpoint does NOT show (its hits-objective row varies meaningfully from `always_admit` in both directions across clusters, e.g. cluster3 0.7107 vs 0.6405, cluster49 0.1065 vs 0.5792). This suggests the cluster49-trained hit-benefit head may have collapsed to predicting a uniformly non-negative value rather than a discriminating one -- consistent with, and a sharper version of, Finding 56's RMSE-based finding that hit-benefit transfer from cluster49 fails everywhere. Not yet confirmed via AUC; flagging as observed pattern, not a settled conclusion.
+
+**Second confound, affects BOTH this run and the original cluster3-trained run equally, not new to cluster49:** `scales = fit_real_scales(args.labels)` defaults to `CLUSTER3_LABELS` regardless of `--checkpoint`, and neither run passed `--labels`. `write_mean_size` is therefore always cluster3's (129.77), but cluster49/50/53's objects run 100-400x larger (cluster49's `object_size` p75 alone is 43,168 bytes). Every `write_weight=1.0` row on these three clusters divides `request.size` by a `write_mean_size` far too small for that cluster's own scale, making the write-penalty term dominate the utility score regardless of predicted benefit -- this is the direct explanation for both runs' near-total admit-nothing collapse on cluster49's `learned[hits, ww=1.0]` (cluster3-trained: hit_rate=0.0311; cluster49-trained: hit_rate=0.0304 -- nearly identical despite being different models, confirming it's a scale artifact, not a model property). **Treat every `write_weight=1.0` row for cluster49/50/53, in both CSVs, as unreliable; `write_weight=0.0` rows are unaffected (no `write_mean_size` term) and remain the trustworthy comparison.** Not fixed here (would need a per-cluster `--labels` override); flagging for the report's limitations section rather than chasing a fix against the deadline.
+
+**Bottom line for the report:** cluster49 training produces real in-distribution RMSE gains on both targets (Finding 56), consistent with its unusually strong intrinsic size-byte correlation (Finding 54) -- but this run's live-replay evaluation, under its current uncalibrated threshold, cannot confirm those gains translate into better admission decisions anywhere, including on cluster49 itself. That is a limitation of this evaluation methodology at tau=0.0, not necessarily evidence the predictor is useless -- the honest, defensible claim for the report is "RMSE improvement did not demonstrably translate to live decision quality under the evaluation methodology available within the project's time budget," not "cluster49 training failed" or "cluster49 training succeeded."
+
+### Finding 58: professor-feedback audit against cluster49/50/53 -- one item well covered (eviction horizon), two genuinely unchecked until now (zero-label rate, churn characterization), two inherited-but-unexercised (byte proxy, threshold calibration), and one NEW instance of a feedback-adjacent risk (write-cost scale assumptions breaking on much larger objects)
+
+Explicit audit, item by item, of the Checkpoint 1 tracker (top of this file) and Checkpoint 2's five items (Finding 20) against the three newly-extracted clusters.
+
+**Well covered, arguably more rigorously than the original clusters got:** feedback item 7 (eviction horizon vs. real eviction age). This was Finding 48 -- the eviction-horizon check was run as a *screening step before extraction*, not after, and is why cluster35 was dropped from the pool and cluster50/49/53 were chosen in the first place.
+
+**Checked just now, not previously run on these three:** feedback item 3 (zero-label rate). Computed directly from the label CSVs: cluster49 24.6%/22.0% (hit/byte), cluster50 46.9%/46.7%, cluster53 54.0%/52.2%. cluster49's rate is notably lower than cluster50/53's (and lower than cluster10's documented 50-61% range, Finding 8) -- consistent with cluster49 having a more concentrated reuse pattern, which (tentatively, not yet confirmed via a real churn metric) may also mean less churn than cluster50/53. Worth a line in the report's data section; not blocking, given the rates are all within the range already established as "substantial but not catastrophic" by Finding 8/16.
+
+**Not checked, genuinely open:** feedback item 2's "make sure real-trace windows actually exercise churn" was answered for cluster3/10/45 with an explicit churn profile (Finding 3). No equivalent churn characterization (unique-object/request ratio, popularity concentration) has been run for cluster49/50/53 -- the zero-label rates above are a weak proxy, not a substitute. If there's time, this is cheap (no model, just counting unique object IDs per window) but it has not been done; flag as a limitation if not addressed before the report.
+
+**Inherited machinery, not exercised on the new clusters:** Checkpoint 2 items 2 (decision-level AUC hygiene with a frequency-alone baseline and class balance, Finding 15/20's methodology) and 3 (the `ΔB̂ = ΔĤ × size` byte proxy, `--byte-proxy` flag) have not been run against cluster49/50/53 at all -- only `analyze_feature_correlations.py`'s raw Pearson numbers (Finding 54) and the uncalibrated live-replay run (Finding 57) exist for them. The byte proxy in particular is a natural, cheap thing to try given cluster49's outlier-strong size correlation (0.8746) -- untested, not because it was judged unimportant, but because it wasn't reached.
+
+**Directly caused the Finding 57 collapse, same family as Checkpoint 2 item 4 (threshold calibration):** `evaluate_real_policies.py` still defaults to uncalibrated `tau=0.0` for every cluster, exactly the limitation Checkpoint 2 item 4 was about -- it was never actually fixed for the switch-collapse case either (Finding 20 item 4, "the switch-collapse fix does not fix the collapse"), and the same uncalibrated-threshold pattern is why Finding 57 can't distinguish a useless byte predictor from a wrong threshold on cluster49/50/53 specifically.
+
+**New risk, not a feedback item itself but in the same spirit as item 5's "don't assume a cost model transfers":** the `write_mean_size` scale-mismatch confound (Finding 57) is a fresh instance of exactly the kind of unstated cross-cluster assumption Checkpoint 1 feedback was pushing on generally (don't assume one cluster's calibration/cost model carries over) -- it didn't surface as a problem for cluster10/45 because their object sizes aren't wildly different from cluster3's, but cluster49/50/53's much larger objects (up to 100-400x) exposed it. Worth naming explicitly as a limitation in the report, since it's a direct, concrete illustration of the general caution the feedback was already raising.
+
+### Finding 59: closing the addressable parity gaps -- churn characterization, decision-level AUC hygiene, and byte proxy extended to cluster49/50/53
+
+Per the user's explicit instruction to bring the three new clusters to parity with cluster3/10/45 wherever that is addressable without a new design decision (threshold calibration, Finding 58's other open item, is excluded -- it was never actually fixed for the original clusters either, Finding 20 item 4, so there is no existing treatment to extend).
+
+**`scripts/profile_candidate_clusters.py` repurposed from a one-time cluster-selection tool into the churn-characterization check itself.** Its original job (picking which candidates to extract) is done; `CANDIDATES` trimmed to `["cluster49", "cluster50", "cluster53"]` (cluster45/13/35 already have documented numbers elsewhere and don't need re-running). Added a per-chunk new-object-rate printout in Finding 3's exact format (`100 * new_this_chunk / CHECKPOINT`) -- the script previously only printed cumulative unique-object counts, which isn't directly comparable to Finding 3's "6.4% decaying to ~1.3-2.4%" / "flat 50.0%" framing for cluster3/cluster10. Not yet run (needs the raw trace, Great Lakes only).
+
+**`scripts/evaluate_decisions.py`'s `LABEL_CSVS` extended** the same way `analyze_feature_correlations.py` and `evaluate_real_policies.py` already were (Finding 54) -- now covers all 6 clusters. This is the exact script behind Checkpoint 2 item 2 (decision-level AUC hygiene: class balance, frequency-alone baseline, nonzero-only convention) and, with `--byte-proxy`, item 3. No capacity/path logic in this script (label-CSV-only, no live replay), so the extension was a pure dict addition, nothing else to touch.
+
+**Commands to close the three gaps (all cheap -- inference/counting only, no training; worth trying directly on the login node first given its few-minute limit, but let me know if any times out and I'll wrap it in sbatch):**
+```bash
+# A: churn characterization (needs the raw trace)
+PYTHONPATH=src python scripts/profile_candidate_clusters.py
+
+# B: decision-level AUC hygiene + frequency baseline, 6 clusters, theta_0
+PYTHONPATH=src python scripts/evaluate_decisions.py
+
+# C: same, byte proxy (matches existing _byteproxy.csv naming so it overwrites with the 6-cluster superset)
+PYTHONPATH=src python scripts/evaluate_decisions.py --byte-proxy \
+    --out results/real_trace/real_decision_evaluation_byteproxy.csv \
+    --diag-out results/real_trace/real_label_auc_diagnostics_byteproxy.csv
+
+# D: live-replay policy eval, byte proxy, 6 clusters, theta_0 (the non-byte-proxy version was already rerun in Finding 54's command 2)
+PYTHONPATH=src python scripts/evaluate_real_policies.py --byte-proxy \
+    --out results/real_trace/real_policy_evaluation_byteproxy.csv
+```
+B/C/D overwrite their existing cluster3/10/45-only CSVs with a strict superset (same rows, plus cluster49/50/53) -- consistent with how Finding 55's default-run extension was already handled, not a loss of the original comparison.
+
+### Finding 60: churn characterization run -- all three new clusters are decaying/cluster3-like, none add a cluster10-like sustained-churn data point; internally consistent with the zero-label ordering already in hand
+
+`scripts/profile_candidate_clusters.py` (job output, Finding 59's command A). Per-chunk new-object rate, Finding 3's exact metric:
+
+| cluster | first chunk | ...decaying to... | last chunk | unique/500k | mean size (B) | stddev (B) |
+|---|---:|---|---:|---:|---:|---:|
+| cluster3 (reference) | 6.4% | decaying | ~1.3-2.4% | 11,400 | 111.2 | 250.2 |
+| cluster49 | 9.5% | 3.2%, 2.3%, 2.3%, 1.3%, 1.4%, 1.1%, 0.9%, 0.7% | 0.5% | 11,597 | 4,671.8 | 10,864.5 |
+| cluster50 | 16.3% | 5.7%, 3.2%, 2.5%, 2.3%, 1.5%, 1.5%, 1.3%, 1.4% | 1.0% | 18,422 | 19,275.4 | 31,278.5 |
+| cluster53 | 11.2% | 5.8%, 5.4%, 4.9%, 4.4%, 4.0%, 3.3%, 2.7%, 2.3% | 2.5% | 23,257 | 3,961.7 | 9,372.1 |
+| cluster10 (reference) | 50.0% | flat, no decay | 50.0% | 250,015 | 22.0 | ~0 |
+
+**All three new clusters decay to a low, cluster3-like settling rate (0.5-2.5%) -- none exhibit cluster10's flat, sustained 50% churn.** This is a real, reportable gap: the three new clusters substantially extend size-scale diversity (mean object sizes 36-173x cluster3's, all heavy-tailed, stddev > mean) and catalog-size diversity (11,597-23,257 unique objects vs. cluster3's 11,400), but not churn-REGIME diversity -- Finding 3's original motivation for including both a decaying-churn and a sustained-churn cluster is still represented by only cluster10 in the publication-track pool. Worth stating plainly in the report's data/limitations section rather than implying all six clusters are independent draws from the same diversity axes.
+
+**Internally consistent with Finding 58's zero-label numbers, a useful cross-check:** ordering the three new clusters by how slowly their churn decays (cluster49 fastest-decaying/lowest-settling < cluster50 < cluster53 slowest-decaying/highest-settling) matches their zero-label-rate ordering exactly (cluster49 24.6%/22.0% < cluster50 46.9%/46.7% < cluster53 54.0%/52.2%). Churnier (more one-hit-wonder-like) traces produce more zero-net-benefit decision rows, which is exactly the mechanism Finding 8/16 already established -- the two independently-computed numbers agree, which is reassuring evidence neither is a fluke.
+
+### Finding 61: byte-benefit ranking from theta_0 is actively backwards on all three new clusters (nonzero AUC 0.07-0.33); the byte proxy fixes this dramatically (0.65-0.93) in ranking terms, but that win is invisible in the live-replay sweep for two separate, already-identified reasons
+
+`scripts/evaluate_decisions.py` (Finding 59 commands B and C), theta_0 (cluster3-trained), all 6 clusters.
+
+**Without the byte proxy, `net_byte_hit_benefit`'s nonzero AUC is below 0.5 (actively anti-correlated ranking) on every one of the three new clusters:** cluster49 0.3293, cluster50 0.0731 (the worst), cluster53 0.2151. This is a clean, decisive explanation for Finding 57's observation that the byte objective's live `byte_hit_rate` never beat `always_admit` on any new cluster -- it isn't only the uncalibrated-tau artifact already flagged there; the underlying ranking is genuinely backwards on the subset of rows that matter.
+
+**`net_hit_benefit`'s nonzero AUC, by contrast, transfers surprisingly well to all three new clusters:** cluster49 0.7141, cluster50 0.9376, cluster53 0.8448 -- comparable to or better than cluster45's own 0.8297. (The "all" AUC, which counts zero-labeled rows as negatives, tells a much less flattering story for the same clusters -- e.g. cluster49 hits "all"=0.2387 -- the same zero-handling-convention-changes-the-story pattern Finding 16 already established, reproduced here on new data; nonzero stays primary per this project's convention.)
+
+**With `--byte-proxy` (`ΔB̂ = ΔĤ × size`), the byte nonzero AUC improves dramatically on all three new clusters:** cluster49 0.3293 -> 0.6534, cluster50 0.0731 -> **0.9344**, cluster53 0.2151 -> 0.8214. This is mechanistically explainable, not a coincidence: Finding 54 already showed these three clusters (cluster49 especially) have an unusually strong true `object_size`/`net_byte_hit_benefit` correlation, and this run shows hit-benefit ranks well on them too -- multiplying a good hit-benefit ranking by a feature (size) that genuinely drives the true byte-benefit target produces a good byte-benefit ranking. Contrast with cluster45, where the proxy only moved nonzero AUC modestly (0.4943 -> 0.5866) -- consistent with Finding 20 item 3's original "transfers unevenly" characterization and with cluster45's much weaker size-byte correlation (0.3447, Finding 54) relative to cluster49's outlier 0.8746.
+
+**This ranking win is NOT visible in Finding 59 command D's live-replay sweep, for two separate reasons, neither a flaw in the proxy itself:**
+1. **At `write_weight=0.0`, `learned[bytes]` with `--byte-proxy` is mathematically identical to `learned[hits]`** on every cluster in that run (e.g. cluster49: both report hit_rate=0.1065, byte_hit_rate=0.0035) -- `byte_proxy = hit_benefit * size`, and since `size > 0` always, multiplying by it never flips the sign of `hit_benefit`, so `utility > 0` is the literal same decision as the hits objective whenever byte_weight is the only active term. This isn't an independent test of the byte proxy at `write_weight=0.0`; it's a restatement of the hits-objective decision.
+2. **At `write_weight=1.0`, the `write_mean_size` scale-mismatch already identified in Finding 57 dominates regardless of proxy** -- cluster49/50/53 still collapse to near-zero admit rates, the same artifact, unrelated to whether the byte term is proxied or not.
+
+**Net: the byte proxy has a real, well-explained ranking advantage on these three clusters that the current live-replay evaluation setup cannot currently demonstrate** -- not because it doesn't work, but because `WRITE_WEIGHTS=(0.0, 1.0)` brackets exactly the two settings where the comparison is either degenerate-by-construction or swamped by the known scale confound. Seeing the proxy's AUC advantage show up live would need an intermediate `write_weight` (so byte_weight's sign-independent scaling actually matters) and a per-cluster `write_mean_size` (so `write_weight=1.0` isn't swamped) -- neither attempted here given the deadline; flag as a specific, actionable follow-up rather than a dead end.
+
+### Finding 62: final weight-blend rerun, corrected reading -- a genuine, mechanistically-grounded objective trade-off under fine-tuning (clean, reportable), and a still-unresolved live-replay calibration problem even after the adaptive fix (report as inconclusive, not as a result)
+
+`results/real_trace/weight_blend_cluster10.csv` pulled in (job completed, Finding 53's implemented fix). Read directly from the raw CSV with Python's `csv` module, not `column -t -s,` (see the correction note on Finding 53: that rendering silently closes up the two genuinely-empty `*_nonzero` columns and shifts every later value left by one column, which is what produced Finding 53's mis-attributed "auc_hits_nonzero" story).
+
+**`auc_hits_nonzero` and `auc_bytes_nonzero` are empty (NaN) in every single row, confirmed as a structural fact about cluster10, not a bug in this run.** Checked directly against the raw label CSV (`cluster10_horizon500_budget.csv`, 499,487 rows): zero rows have a negative `net_hit_benefit` OR a negative `net_byte_hit_benefit` -- both targets are exactly zero or strictly positive on cluster10, never negative. `roc_auc` returns NaN whenever one class is empty; restricting to nonzero rows leaves only positives (n_neg=0) for both targets on this cluster, so the nonzero AUC is mathematically undefined here, every time, by any script. This is the same fact Finding 20 item 2 already documented for cluster10 ("label_neg = 0 exactly"), now confirmed to apply to both targets, and explains why Finding 24/45's own documented cluster10 hit-benefit AUC values (0.056, 0.9993, 0.977 in different contexts) were always effectively the `all` variant too, whether or not that was stated explicitly at the time -- there never was a usable nonzero number for cluster10's hit-benefit to begin with.
+
+**Corrected reading: `auc_hits_all` and `auc_bytes_all` move in OPPOSITE directions as beta increases, and the result is more interesting than Finding 53's mis-attributed version.**
+
+| beta | auc_hits_all | auc_bytes_all |
+|---:|---:|---:|
+| 0.0 (pure theta_0) | 0.0006 | 0.9994 |
+| 0.1 | 0.0008 | 0.9995 |
+| 0.2 | 0.6628 | 0.9995 |
+| 0.3 | 0.9988 | 0.9994 |
+| 0.4 | 0.9995 | 0.9981 |
+| 0.5 | 0.9995 | 0.9959 |
+| 0.6 | 0.9995 | 0.9878 |
+| 0.7 | 0.9995 | 0.9778 |
+| 0.8 | 0.9995 | 0.8893 |
+| 0.9 | 0.9995 | 0.3524 |
+| 1.0 (pure theta_1) | 0.9995 | 0.0058 |
+
+**Hit-benefit ranking on cluster10 is catastrophically backwards at beta=0 (0.0006, consistent with Finding 24's documented 0.056 for a single-cluster-trained model) and is fixed almost completely by a small amount of blending -- saturating near-perfect (0.9995) by beta≈0.3 and staying there all the way to beta=1.0.** This is a clean, graded "a little retraining goes a long way" signal for the hits objective specifically -- actually answering part of the original RQ3 question this whole experiment was built to test.
+
+**Byte-benefit ranking shows the mirror-image trade-off: it starts near-perfect under theta_0 alone (0.9994) and degrades progressively and smoothly as more cluster10-specific fine-tuning is blended in, collapsing to 0.0058 (strongly backwards) at beta=1.0.** Plausible mechanism, not directly confirmed here: the shared-hidden-layer leaked-size-sensitivity effect already documented in Finding 26/33 (theta_0's byte-benefit head partly rides on size-sensitivity learned for hit-benefit on cluster3, where size is informative) would be exactly what fine-tuning toward cluster10 (near-zero size variance, Finding 4) erodes first, since cluster10's own training signal has nothing to reinforce that borrowed sensitivity with.
+
+**Together, this is a genuine, mechanistically-explicable OBJECTIVE TRADE-OFF under single-cluster fine-tuning -- directly relevant to RQ2, not just RQ3 -- and is the clean, reportable result from this entire experiment.** Report it as: fine-tuning toward a new cluster can repair one objective's ranking quickly while actively destroying another's, not as a a simple "more retraining is better" or "worse" story.
+
+**The live-replay side of the experiment is still not usable, even after Finding 53's adaptive-recalibration fix.** `accepted_decision_rate` stays in the 0.73-1.0 range across the ENTIRE beta sweep and every preference/write_weight combination -- never close to `target_admit_rate`'s ~50.0% target, and `hit_rate`/`byte_hit_rate` stay clustered near cluster10's already-documented degenerate ~0.50 baseline (Finding 45) throughout, dipping only mildly (to ~0.42) around beta=0.6-0.7 before recovering. The adaptive mechanism (Finding 53) fixed the *admit-everything-at-one-specific-beta* collapse (Finding 52) but not a *persistent* over-admission across the whole sweep. Plausible mechanism, not confirmed: `LearnedAdmissionPolicy`'s rolling recalibration window (`_recent_utilities`, Finding 20.4/22.1's mechanism) is updated continuously across the ENTIRE replay including the ~400k-request warmup phase, using `FeatureTracker` state (e.g. `historical_frequency`) that accumulates monotonically and never resets over one long contiguous single-pass replay -- if the utility distribution has a sustained secular trend rather than being stationary, a window calibrated on the *recent past* will systematically lag a *still-rising* present, producing persistent over-admission rather than self-correcting. This would be a different, more fundamental failure mode than Finding 52's single-beta collapse, and is not fixed by recalibrating faster or recalibrating per-beta -- it would need either a non-cumulative feature set or a target that accounts for drift, neither attempted here.
+
+**This is the final run of this experiment for the course report (user's own framing).** Recommended write-up: report the AUC-based objective trade-off (hits fixed quickly, bytes degraded progressively) as the experiment's headline, reportable result. Report the live-replay hit_rate/byte_hit_rate curve as inconclusive -- confounded by a calibration-drift problem that survived two separate fixes within the available time -- rather than reading anything into its shape as a retraining-amount signal. This is itself a legitimate negative methodological finding (adaptive recalibration, the standard fix for offline/live distribution mismatch elsewhere in this project, is not sufficient when the live distribution itself drifts over a single long replay), not a failure to report around.
+
 ## Open questions / next steps
 
+- **Raised during presentation planning: how much retraining is
+  needed to recover useful performance on a new cluster, and does a small
+  amount (e.g. fine-tuning on a limited sample of the new workload) do
+  meaningfully better than the zero-retraining numbers in Finding 42/45?**
+  **Design finalized in Finding 50 (weight-space blending, `scripts/blend_weights_mlp.py`); not yet run.** Every RQ3 result to date is
+  either zero-shot (single-cluster training) or pooled-before-deployment
+  (pooled training), never "retrain a little after seeing some of the new
+  cluster." Flagged explicitly as future work for the report; if time
+  allows before the final presentation, worth a small feasibility
+  experiment (e.g. fine-tune the frozen cluster3 model on a small labeled
+  sample of cluster10 or cluster45 and compare against the zero-shot and
+  pooled numbers already in hand) rather than asserting an answer without
+  running it.
 - ~~Switch-collapse (Finding 20.4)~~ -- **RESOLVED as a side effect of
   fixing the cluster10 validation leak (Finding 24)**; the retrained model
   no longer collapses even with the original fixed-threshold calibration,

@@ -6,7 +6,7 @@
 #SBATCH --mem=8G
 #SBATCH --time=02:00:00
 #SBATCH --partition=standard
-#SBATCH --account=eecs542w26s001_class
+#SBATCH --account=YOUR_ACCOUNT_HERE
 #SBATCH --array=0-143%8
 #SBATCH --output=logs/cad_%A_%a.out
 #SBATCH --error=logs/cad_%A_%a.err

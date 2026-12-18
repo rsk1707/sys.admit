@@ -5,13 +5,14 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=16G
 #SBATCH --time=12:00:00
-#SBATCH --account=engin1
+#SBATCH --account=YOUR_ACCOUNT_HERE
 #SBATCH --partition=standard
 #SBATCH --output=logs/real_trace_%j.out
 #SBATCH --error=logs/real_trace_%j.err
 
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR}"
+[ -f "${SLURM_SUBMIT_DIR}/env.sh" ] && source "${SLURM_SUBMIT_DIR}/env.sh"
 mkdir -p logs results/real_trace
 
 module load python/3.12.1
@@ -26,7 +27,7 @@ from cache_research.core import Request
 from cache_research.dataset import generate_dataset
 from cache_research.real_trace import iter_requests
 
-TRACE_ROOT = "/scratch/engin_root/engin1/srikrish/sys-admit/twitter_traces/sample100"
+TRACE_ROOT = os.environ["TWITTER_TRACE_ROOT"]
 OUT_ROOT = "results/real_trace"
 
 # Capacities match the eviction-age calibration already logged in

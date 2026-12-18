@@ -1,0 +1,19 @@
+{
+  "mode": "real",
+  "capacity": 921373,
+  "trace": "/path/to/twitter_traces/sample100/cluster53.oracleGeneral.sample100.zst",
+  "max_records": 50000,
+  "n_requests": 50000,
+  "horizons": [
+    500
+  ],
+  "eviction_age": {
+    "n_evictions": 22195,
+    "mean": 218.5584140572201,
+    "median": 179.0,
+    "p90": 314.0,
+    "p99": 892.1800000000039,
+    "frac_evictions_after_horizon_500": 0.03352106330254562,
+    "frac_evictions_within_horizon_500": 0.9664789366974543
+  }
+}

@@ -5,7 +5,7 @@
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=8G
 #SBATCH --time=00:10:00
-#SBATCH --account=dkoutra0
+#SBATCH --account=YOUR_ACCOUNT_HERE
 #SBATCH --partition=standard
 #SBATCH --output=logs/synth_sensitivity_%j.out
 #SBATCH --error=logs/synth_sensitivity_%j.err
