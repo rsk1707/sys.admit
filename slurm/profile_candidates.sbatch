@@ -5,7 +5,7 @@
 #SBATCH --cpus-per-task=2
 #SBATCH --mem=8G
 #SBATCH --time=00:30:00
-#SBATCH --account=engin1
+#SBATCH --account=YOUR_ACCOUNT_HERE
 #SBATCH --partition=standard
 #SBATCH --output=logs/profile_candidates_%j.out
 #SBATCH --error=logs/profile_candidates_%j.err

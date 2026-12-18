@@ -5,7 +5,7 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=8G
 #SBATCH --time=01:00:00
-#SBATCH --account=engin1
+#SBATCH --account=YOUR_ACCOUNT_HERE
 #SBATCH --partition=standard
 #SBATCH --output=logs/eval_real_policies_%j.out
 #SBATCH --error=logs/eval_real_policies_%j.err

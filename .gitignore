@@ -57,4 +57,19 @@ slurm-*.err
 .ipynb_checkpoints/
 PROJECT_CONTEXT_MULTI_OBJECTIVE_CACHE_ADMISSION.md:Zone.Identifier
 
+# ==========================================
+# Personal environment config (see env.example.sh)
+# ==========================================
+env.sh
+
+# ==========================================
+# AI-assistant configuration/instructions
+# (not part of the graded artifact)
+# ==========================================
+CLAUDE.md
+.claude/
+.cursorrules
+.github/copilot-instructions.md
+AGENTS.md
+
 reports/

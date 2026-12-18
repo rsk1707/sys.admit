@@ -5,13 +5,14 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=16G
 #SBATCH --time=11:00:00
-#SBATCH --account=engin1
+#SBATCH --account=YOUR_ACCOUNT_HERE
 #SBATCH --partition=standard
 #SBATCH --output=logs/cluster10_budget_%j.out
 #SBATCH --error=logs/cluster10_budget_%j.err
 
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR}"
+[ -f "${SLURM_SUBMIT_DIR}/env.sh" ] && source "${SLURM_SUBMIT_DIR}/env.sh"
 mkdir -p logs results/real_trace
 
 module load python/3.12.1
@@ -22,6 +23,7 @@ export PYTHONUNBUFFERED=1
 
 python - <<'PYEOF'
 import csv
+import os
 import time
 
 from cache_research.core import (
@@ -41,7 +43,7 @@ from cache_research.real_trace import iter_requests
 # see docs/decision_log.md Finding 7 for why the full window is unlikely
 # to finish, and why that is an acceptable, documented outcome rather than
 # a failure.
-PATH = "/scratch/engin_root/engin1/srikrish/sys-admit/twitter_traces/sample100/cluster10.oracleGeneral.sample100.zst"
+PATH = os.environ["TWITTER_TRACE_ROOT"] + "/cluster10.oracleGeneral.sample100.zst"
 CAPACITY = 55068   # 1% of cluster10 working set, matches docs/decision_log.md Finding 6
 HORIZON = 500
 MAX_RECORDS = 500_000

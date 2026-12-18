@@ -6,7 +6,7 @@
 #SBATCH --mem=8G
 #SBATCH --time=02:00:00
 #SBATCH --partition=standard
-#SBATCH --account=eecs542w26s001_class
+#SBATCH --account=YOUR_ACCOUNT_HERE
 #SBATCH --output=logs/train_%j.out
 #SBATCH --error=logs/train_%j.err
 

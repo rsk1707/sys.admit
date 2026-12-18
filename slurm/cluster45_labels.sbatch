@@ -5,13 +5,14 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=8G
 #SBATCH --time=01:30:00
-#SBATCH --account=engin1
+#SBATCH --account=YOUR_ACCOUNT_HERE
 #SBATCH --partition=standard
 #SBATCH --output=logs/cluster45_labels_%j.out
 #SBATCH --error=logs/cluster45_labels_%j.err
 
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR}"
+[ -f "${SLURM_SUBMIT_DIR}/env.sh" ] && source "${SLURM_SUBMIT_DIR}/env.sh"
 mkdir -p logs results/real_trace
 
 module load python/3.12.1
@@ -22,6 +23,7 @@ export PYTHONUNBUFFERED=1
 
 python - <<'PYEOF'
 import csv
+import os
 import time
 
 from cache_research.core import (
@@ -44,7 +46,7 @@ from cache_research.real_trace import iter_requests
 # working set (181,140 unique objects x 53.3 mean bytes), matching the
 # convention used for cluster3 and cluster10, not the smaller 50k-window
 # figure from an earlier, more conservative version of this job.
-PATH = "/scratch/engin_root/engin1/srikrish/sys-admit/twitter_traces/sample100/cluster45.oracleGeneral.sample100.zst"
+PATH = os.environ["TWITTER_TRACE_ROOT"] + "/cluster45.oracleGeneral.sample100.zst"
 CAPACITY = 96548
 HORIZON = 500
 MAX_RECORDS = 500_000
