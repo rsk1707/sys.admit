@@ -48,9 +48,10 @@ def save_figure(fig, name):
 
 
 def fig_rq2_correlation():
-    """Finding 8/12: hit/byte-benefit correlation per cluster."""
+    """Finding 14: hit/byte-benefit correlation per cluster (full-window,
+    corrected; cluster10 was 1.0000 on the earlier partial-window run)."""
     clusters = ["cluster3", "cluster45", "cluster10"]
-    values = [0.459, 0.5442, 1.0000]
+    values = [0.459, 0.5442, 0.8620]
 
     fig, ax = plt.subplots(figsize=(6.4, 3.8))
     bars = ax.bar(clusters, values, color=[COLORS[c] for c in clusters], width=0.55)
