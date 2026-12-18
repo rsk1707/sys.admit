@@ -5,7 +5,7 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=8G
 #SBATCH --time=08:00:00
-#SBATCH --account=dkoutra0
+#SBATCH --account=YOUR_ACCOUNT_HERE
 #SBATCH --partition=standard
 #SBATCH --output=logs/cluster50_labels_%j.out
 #SBATCH --error=logs/cluster50_labels_%j.err
@@ -18,6 +18,7 @@
 
 set -euo pipefail
 cd "${SLURM_SUBMIT_DIR}"
+[ -f "${SLURM_SUBMIT_DIR}/env.sh" ] && source "${SLURM_SUBMIT_DIR}/env.sh"
 mkdir -p logs results/real_trace
 
 module load python/3.12.1
@@ -26,8 +27,10 @@ source ~/cad-venv/bin/activate
 export PYTHONPATH=src
 export PYTHONUNBUFFERED=1
 
+TRACE_ROOT="${TWITTER_TRACE_ROOT:?Set TWITTER_TRACE_ROOT in env.sh -- copy env.example.sh to env.sh and edit it first.}"
+
 python scripts/generate_real_labels.py \
-    --trace /scratch/engin_root/engin1/srikrish/sys-admit/twitter_traces/sample100/cluster50.oracleGeneral.sample100.zst \
+    --trace "${TRACE_ROOT}/cluster50.oracleGeneral.sample100.zst" \
     --capacity 3550914 \
     --horizon 500 \
     --max-records 500000 \

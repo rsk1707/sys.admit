@@ -5,7 +5,7 @@
 #SBATCH --cpus-per-task=4
 #SBATCH --mem=8G
 #SBATCH --time=01:30:00
-#SBATCH --account=dkoutra0
+#SBATCH --account=YOUR_ACCOUNT_HERE
 #SBATCH --partition=standard
 #SBATCH --output=logs/p1_churn_eval_%j.out
 #SBATCH --error=logs/p1_churn_eval_%j.err

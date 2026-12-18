@@ -78,7 +78,7 @@ THETA0_CHECKPOINT = Path("models/mlp_real_multioutput_v1.pt")
 CLUSTER10_LABELS = Path("results/real_trace/cluster10_horizon500_budget.csv")
 TRACE_ROOT = Path(os.environ.get(
     "TWITTER_TRACE_ROOT",
-    "/scratch/engin_root/engin1/srikrish/sys-admit/twitter_traces/sample100",
+    "/path/to/twitter_traces/sample100",
 ))
 CLUSTER10_TRACE = TRACE_ROOT / "cluster10.oracleGeneral.sample100.zst"
 CLUSTER10_CAPACITY = 55068

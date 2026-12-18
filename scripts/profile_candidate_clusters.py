@@ -32,11 +32,15 @@ its sample100 file (already downloaded -- no new download needed):
 Run from the repository root:
     PYTHONPATH=src python scripts/profile_candidate_clusters.py
 """
+import os
 from pathlib import Path
 
 from cache_research.real_trace import iter_oracle_records
 
-TRACE_ROOT = Path("/scratch/engin_root/engin1/srikrish/sys-admit/twitter_traces/sample100")
+TRACE_ROOT = Path(os.environ.get(
+    "TWITTER_TRACE_ROOT",
+    "/path/to/twitter_traces/sample100",
+))
 CANDIDATES = ["cluster49", "cluster50", "cluster53"]
 WINDOW = 500_000
 CHECKPOINT = 50_000
